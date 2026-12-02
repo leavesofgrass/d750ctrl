@@ -39,8 +39,10 @@ The tools were built for that first. Every fact below comes from what the code d
 - Line mode is also chosen on its own when the output is not a terminal.
 - You type a line and press Enter to send it to the station you chose. Commands are `/to CALL`,
   `/list`, `/status` and `/quit`.
-- The result of each of your messages is said in words: waiting, sent with the try number out of 5,
-  acknowledged, refused, or did not acknowledge after 5 tries.
+- The result of each of your messages is said in words: waiting, sent with the try number out of 5
+  on the air or out of 3 by internet, acknowledged, refused, did not acknowledge, or expired.
+- [aprs-mail](aprs-mail.md) is a mailbox built for line by line reading: each line starts with its
+  key word, and its first clause ends within 40 cells.
 - A new message from another station arrives as a line that starts with the time and the words "New
   from" and the call sign.
 - The screen mode keeps the cursor on the typing line, and on the chosen line in a list, so a screen

@@ -1,0 +1,4 @@
+#!/bin/sh
+# aprs-mail: the APRS mailbox, one line at a time, through d750-aprs. aprs-mail --help for the words.
+here=$(dirname "$(readlink -f "$0")")
+exec python3 -I "$here/aprs-mail.py" "$@"

@@ -94,6 +94,9 @@ jobs:
       - name: APRS chat (aprschat-test.py)
         run: python3 -I tests/aprschat-test.py
 
+      - name: APRS mailbox (aprs-mail-test.py)
+        run: python3 -I tests/aprs-mail-test.py
+
       - name: The station tool, with fake services (station-test.py)
         run: python3 -I station/station-test.py
 

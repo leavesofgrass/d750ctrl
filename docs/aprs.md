@@ -4,8 +4,8 @@
 
 `d750-aprs` turns the TM-D750's built-in TNC into a complete APRS station that runs in the
 background. A TNC is a packet modem. d750-aprs reads every packet the radio decodes and says it as
-one plain line of text. It can beacon your position, send and acknowledge APRS messages, act as a
-receive-only iGate, act as a fill-in digipeater, and share the TNC with other APRS programs. (See
+one plain line of text. It can beacon your position, send and acknowledge APRS messages, act as an
+iGate, act as a fill-in digipeater, and share the TNC with other APRS programs. (See
 the [glossary](glossary.md) for APRS, iGate, digipeater and the other terms.)
 
 **Nothing transmits until transmit is on.** Transmit starts off. With it off, d750-aprs holds back
@@ -17,7 +17,16 @@ d750-aprs transmit on
 ```
 
 and off again with `d750-aprs transmit off`. The setting is kept in `aprs.conf`, so it survives a
-restart. The digipeater also needs transmit on, and it repeats nothing while transmit is off.
+restart, whether it was changed with this command or by another program through the control
+socket. The digipeater also needs transmit on, and it repeats nothing while transmit is off.
+
+Transmit off covers APRS-IS too: none of the station's own messages, acknowledgements, status
+messages or beacons goes to APRS-IS while it is off. Gating what the radio hears goes on. Turning
+transmit off also expires every message of the station's own still waiting; nothing waits for
+transmit to come back on, and the reply says how many expired, such as "Transmitting is off. 2
+waiting messages expired." `d750-aprs transmit off` tells the running daemon first and then saves
+the setting, so a settings file that cannot be written never keeps the daemon transmitting; the
+command then says the setting was not saved and that a restart would read the old value.
 
 ## Before you start
 
@@ -82,16 +91,17 @@ d750-aprs status
 
 The reply is one line. It names your call and says whether the TNC is connected, whether
 transmitting is on or off, how many packets it has heard, how many KISS programs are connected, how
-many messages are waiting, whether the iGate is on and logged in, and the digipeater state.
+many messages are waiting, whether the iGate is on and logged in, the digipeater state, and at the
+very end "Auto ack on." or "Auto ack off.".
 
-Queue a message. It waits, because transmit is off:
+Try to queue a message while transmit is off:
 
 ```sh
 d750-aprs send W7XYZ "Meet at the food carts"
 ```
 
-The reply says the message was queued with a number. The log says it waits until transmitting is on.
-Turn transmit on only when you mean to send it.
+The reply is "Not queued: transmit is off." Nothing is queued for later. Turn transmit on only when
+you mean to send, then send again; the reply says the message was queued with a number.
 
 ## What it can do
 
@@ -108,15 +118,31 @@ d750-aprs: APRS through the TM-D750's TNC in KISS mode.
   d750-aprs beacon             send the home beacon now
   d750-aprs announce           send the status message (status in aprs.conf) now; it also goes every 6 hours
   d750-aprs transmit on|off    allow or stop every transmission: beacons, messages, acks, KISS programs
-  d750-aprs igate on|off       pass what the radio hears to APRS-IS (receive-only; needs aprsis_pass)
+  d750-aprs auto_ack on|off    acknowledge messages to this exact call, or not
+  d750-aprs igate on|off       gate what the radio hears to APRS-IS, and send this station's own
+                               messages and acks there when needed (needs aprsis_pass)
   d750-aprs digi off|fillin|wide   repeat APRS packets: fillin for WIDE1-1 and our call, wide also WIDEn-N
-  d750-aprs send CALL TEXT     send an APRS message, retried until acknowledged
+  d750-aprs send CALL TEXT     send an APRS message, retried until acknowledged; refused with transmit off
+  d750-aprs state              the daemon's state as one JSON line, for programs; changes nothing
 Settings: ~/.config/d750ctrl/aprs.conf. Logs: ~/.local/share/d750ctrl/log/aprs-DATE.txt.
 ```
 
 Running `d750-aprs` with no arguments, or with anything it does not know, prints the same text.
 
-- `transmit`, `digi` and `igate` save the new value in `aprs.conf` first and then tell the daemon.
+- `digi`, `igate`, `transmit on` and `auto_ack on` save the new value in `aprs.conf` first and then
+  tell the daemon; when the save fails, `transmit on` and `auto_ack on` stay off and exit 1.
+  `transmit off` and `auto_ack off` tell the daemon first and then save; when the save fails they say
+  so, warn that a restart would read the old value, and exit 1. The daemon saves `transmit` and
+  `auto_ack` itself too, when another program changes them through the control socket; off takes
+  effect at once there too, saved or not.
+- Every subcommand that talks to the daemon waits at most 15 seconds for its answer. With none, it
+  says "No answer from the d750-aprs daemon in 15 seconds. It may have acted: check d750-aprs status
+  before trying again." and exits 1.
+- `state` answers one JSON line: `capability` (1), `version`, `tnc`, `transmit`, `auto_ack`,
+  `igate`, `clock_ok`, `starting`, `waiting`, `sent_last_hour` and `cap`. It changes nothing and
+  sends nothing. [aprs-mail](aprs-mail.md) reads it before it lets you send.
+- Only one daemon runs at a time. A second one says "Another d750-aprs daemon holds the lock. This
+  one stops." and exits 1, before it opens any port or socket.
   If the daemon is not running, the value is still saved, and the command says "The d750-aprs daemon
   is not running" and how to start it.
 - `beacon` sends the home beacon now. It needs `lat` and `lon`, and it needs transmit on.
@@ -139,10 +165,13 @@ local time. A line gives the call first, then what the packet says in words:
 
 A second file, `aprs-DATE.raw`, holds the packets in the usual one-line text form
 (`CALL>DEST,PATH:info`), marked RX, TX, IS and so on. This is the file to read when you need the
-exact packet.
+exact packet. Control characters in a packet are written as spaces, so every packet is one line and
+no packet can make a line of its own.
 
 A message addressed to your call (with or without an SSID) is logged as "Message from CALL: text"
-and is not shown as an ordinary line.
+and is not shown as an ordinary line. One to the bare call ends "Sent to CALL, not answered by this
+station". A message heard on the air for another of your SSIDs keeps its ordinary line and is also
+written to the message history, marked as not answered, with no notice.
 
 ### The beacon
 
@@ -154,29 +183,64 @@ needs `lat` and `lon` and needs transmit on. The log says "Beacon sent" when it 
 
 ### Messages
 
-- `d750-aprs send CALL TEXT` queues an APRS message. It is sent with retries until the other station
-  acknowledges it. There are 5 tries, the first at once, and each wait is twice the one before,
-  starting at 30 seconds. After 5 tries it gives up, logs "was not acknowledged after 5 tries", and
-  sends a notice (see below).
-- A message waits in the queue while transmit is off. It does not fail while it waits.
+- `d750-aprs send CALL TEXT` queues an APRS message. It goes on the air with retries until the other
+  station acknowledges it: 5 tries, at 0, 30, 90, 210 and 450 seconds.
+- When the 5 radio tries are spent, or the TNC has been down for 60 seconds, the message moves to
+  APRS-IS, if the iGate is logged in and verified: 3 tries, 60 seconds apart, with the same message
+  number. A message on APRS-IS never goes back to the radio, and no internet try starts within 30
+  seconds of the same message's last radio try. One duplicate is possible, when a radio try reached
+  the station but its acknowledgement came late; the same number lets the receiver drop it.
+- After 3 internet tries it gives up, logs "was not acknowledged", and sends a notice (see below).
+- No try starts later than 30 minutes after the message was queued. A message still waiting then is
+  removed, logged as expired, and a notice says "APRS message to CALL expired, not sent". A message
+  that says it was queued in the future expires at once.
+- A send whose numbers or entries cannot be saved is not queued: the reply is "Not queued: the outbox
+  file could not be saved." (or the state file), and nothing waits in memory.
+- Refused, with nothing queued: any send while transmit is off ("Not queued: transmit is off."); a
+  destination that is not a call sign, or is this station's exact call or bare call; and a send past
+  60 messages in the last hour, each part counted ("Not queued: 60 messages in the last hour, the
+  limit. The next can go at HH:MM."). Another of your SSIDs, and another station's bare call, are
+  allowed.
+- None of the station's own messages or acknowledgements goes out in the first 60 seconds after the
+  daemon starts, or while the clock reads earlier than the newest time in its saved state; the log
+  says why once.
 - Messages longer than 67 characters go in parts, split between words. Each part has its own message
-  number. The characters `|`, `~` and `{` are replaced, because APRS keeps them for itself, and
+  number, and the parts live and die together: when one expires or fails, the others still waiting
+  go with it. The characters `|`, `~` and `{` are replaced, because APRS keeps them for itself, and
   control characters are dropped.
-- Messages for your call are acknowledged automatically. A message already seen in the last 30
-  minutes is not logged again, but is acknowledged again.
+- Waiting messages are kept in `aprs-outbox.json`, beside the state file, written whole and synced
+  after every change, so a restart keeps them. A file that cannot be read is renamed aside with a
+  name ending `.bad`, never deleted; the daemon starts with nothing waiting, refuses new messages for
+  60 minutes, and says so in its log and with one notice. Each entry is also checked as a send is:
+  its destination must be a call this station sends to, and its text exactly what the message
+  cleaner leaves. An entry that fails is expired, logged, and never sent.
+- The timer loop that runs beacons, expiry and heartbeats never stops in silence: an error in a pass
+  is logged once, sent as one notice to the alerts topic (at most one an hour), and the loop goes on.
+- An acknowledgement or refusal closes a message only when it is addressed to this exact call and
+  comes from the station the message went to, SSID included. Any other is logged and ignored.
+- With `auto_ack = on`, messages for this exact call are acknowledged: a message that came on the
+  air is acknowledged on the air, and one that came by APRS-IS by APRS-IS only, never on the air.
+  Only a sender with a valid call is answered, at most 10 acknowledgements an hour to one sender and
+  120 in all. A message to the bare call, or to another of your SSIDs, is never acknowledged.
+- A message already seen in the last 30 minutes is not logged again. Message notices are at most 20
+  an hour; past that they are logged only.
 - Every message event, in and out, is written to `~/.local/share/d750ctrl/log/messages.jsonl`, which
-  [aprschat](aprschat.md) reads. With the iGate on, messages for your call sent through the internet
-  (from aprs.fi, for one) also arrive, and are acknowledged back through the internet.
+  [aprschat](aprschat.md) and [aprs-mail](aprs-mail.md) read. Each `sent` event says the try, of how
+  many (5 on the air, 3 by APRS-IS), and which way. With the iGate on, messages for your call sent
+  through the internet (from aprs.fi, for one) also arrive.
 
-### Receive-only iGate
+### The iGate
 
 An iGate passes packets heard on the air to APRS-IS, the internet network that APRS stations feed.
-`d750-aprs igate on` makes your station a receive-only iGate:
+`d750-aprs igate on` makes your station an iGate:
 
 - It passes what the radio hears to APRS-IS, marked `qAR` with your call.
 - It skips packets marked NOGATE, RFONLY, TCPIP or TCPXX, empty packets, queries, third-party
   packets, and a packet it already passed in the last 30 seconds.
-- It never transmits anything it gets from the internet.
+- It never transmits anything it gets from the internet on the air.
+- Through the same login it sends this station's own messages and acknowledgements to APRS-IS when
+  needed: the acknowledgement for a message that came by APRS-IS, and a message the radio could not
+  deliver (see Messages). Transmit off stops these too.
 - It needs your APRS-IS passcode in `aprsis_pass`. If it is empty, the log says the iGate is on but
   nothing is gated. If APRS-IS does not accept the passcode, the log says so and it tries again in
   30 minutes.
@@ -223,7 +287,10 @@ the one that carries it.
 `status` in `aprs.conf` is a short line (up to 62 characters) about the station, such as "Fill-in
 digipeater and RX iGate". It goes out every `status_interval` minutes (360, which is 6 hours, by
 default, and never less than 30), on the air and straight to APRS-IS, so aprs.fi shows what the
-station is. Leave `status` empty to send none. `d750-aprs announce` sends it now.
+station is. Leave `status` empty to send none. `d750-aprs announce` sends it now. With transmit off
+it goes nowhere, neither on the air nor to APRS-IS, and `announce` answers "No status sent: set
+status in aprs.conf, and transmit must be on." The same holds for the beacon: with transmit off
+there is no beacon, and so no `fallback` copy to APRS-IS either.
 
 ### Sharing the TNC with other programs
 
@@ -241,7 +308,7 @@ not logged.
   that is not there.
 - With `notify = on`, it posts through the `notify` command (one of the [station
   tools](station-tools.md)): APRS messages for this station go to the `notify_topic` (aprs), a
-  message that failed after 5 tries goes there too, and the restart notices below go to the alerts
+  message that was not acknowledged or expired goes there too, and the restart notices below go to the alerts
   topic.
 
 ### The radio switched off

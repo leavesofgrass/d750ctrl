@@ -1,6 +1,8 @@
-"""Offline tests for d750-aprs: KISS, AX.25, APRS parsing and the plain lines.
+"""Offline tests for d750-aprs: KISS, AX.25, APRS parsing, the plain lines, and the guards on the station's
+own messages and acknowledgements.
 
-Run: python3 -I tests/d750-aprs-test.py. Nothing here opens a port or transmits.
+Run: python3 -I tests/d750-aprs-test.py. Nothing here opens a port or transmits: stand-ins take the place of
+the serial port, the air and APRS-IS, and every state, settings and log path is in a throwaway folder.
 """
 
 import importlib.util
@@ -14,6 +16,14 @@ TOP = os.path.dirname(HERE)
 spec = importlib.util.spec_from_file_location("aprs", os.path.join(TOP, "d750-aprs.py"))
 aprs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(aprs)
+
+# Every path the program could write or read is moved into a throwaway folder first, before any daemon is
+# made, so nothing here can reach the station's own settings, state, logs, socket or push files.
+import tempfile
+SAFE = tempfile.mkdtemp(prefix="d750-aprs-test-paths-")
+aprs.CONF, aprs.STATE, aprs.LOGDIR = (os.path.join(SAFE, n) for n in ("aprs.conf", "aprs.json", "log"))
+aprs.MESSAGES, aprs.SOCK = os.path.join(aprs.LOGDIR, "messages.jsonl"), os.path.join(SAFE, "d750-aprs.sock")
+aprs.PUSH_FILES = {w: os.path.join(SAFE, f"push-{w}") for w in aprs.PUSH_FILES}
 
 passed = failed = 0
 
@@ -250,6 +260,7 @@ with tempfile.TemporaryDirectory() as tmp:
     aprs.STATE, aprs.MESSAGES = os.path.join(tmp, "state.json"), os.path.join(tmp, "messages.jsonl")
     d = aprs.Daemon(dict(aprs.DEFAULTS, call=me, transmit="on", notify="off"))
     d.say = d.raw = lambda *a: None
+    d.started_mono -= aprs.START_HOLD + 1     # past the first minute after a start, when acks may go
     sent = []
     d.send_frame = lambda info, path=None, why="": sent.append(info) or True
     ids = d.send_message("w7xyz", "hello")
@@ -522,6 +533,670 @@ with tempfile.TemporaryDirectory() as tmp:
     aprs.set_conf("comment", "new text", path)
     check("set_conf keeps the file owner only", oct(os.stat(path).st_mode & 0o777), "0o600")
     check("set_conf changes one line", open(path).read(), "# note\ncall = N0CALL-2\ncomment = new text\n")
+
+# ---------------------------------------------------------------- the station's own messages and acks
+# Every guard below has a check that fails when the guard is taken out. Times come from a stand-in clock,
+# never the wall clock, so nothing waits. Each daemon has a folder of its own for its state, outbox, lock,
+# settings and logs; nothing opens a port, and a recorder stands in for the air and for APRS-IS.
+import asyncio
+
+ME ="W7TST-2"
+BASE = "W7TST"
+NOW = datetime(2026, 12, 1, 18, 0).timestamp()
+
+
+class Clock:
+    def __init__(self, wall=NOW):
+        self.wall, self.m = wall, 5000.0
+
+    def time(self):
+        return self.wall
+
+    def mono(self):
+        return self.m
+
+    def tick(self, s, wall=True):
+        self.m += s
+        if wall:
+            self.wall += s
+
+
+class ISWriter:
+    def __init__(self):
+        self.lines = []
+
+    def write(self, b):
+        self.lines.append(b.decode("latin-1").strip())
+
+
+folders = []
+
+
+def mk(folder=None, started_ago=120, state=None, **conf):
+    """A daemon with recorders for the air, APRS-IS, notices and both logs, in a folder of its own."""
+    if folder is None:
+        folder = tempfile.mkdtemp(prefix="d750-aprs-test-")
+        folders.append(folder)
+    aprs.STATE = os.path.join(folder, "aprs.json")
+    aprs.MESSAGES = os.path.join(folder, "messages.jsonl")
+    aprs.CONF = os.path.join(folder, "aprs.conf")
+    aprs.LOGDIR = folder
+    for path in (aprs.STATE, aprs.MESSAGES, aprs.CONF, aprs.LOGDIR):
+        assert os.path.realpath(path).startswith(os.path.realpath(folder)), path
+    if state is not None:
+        json.dump(state, open(aprs.STATE, "w"))
+    c = Clock()
+    d = aprs.Daemon(dict(aprs.DEFAULTS, **dict(dict(call=ME, transmit="on", notify="on"), **conf)))
+    d.folder, d.c = folder, c
+    d.clock, d.mono = c.time, c.mono
+    d.started_mono = c.m - started_ago
+    d.tnc_down_since = None
+    d.lines, d.raws, d.told, d.air = [], [], [], []
+    d.say = d.lines.append
+    d.raw = d.raws.append
+    d.notify = lambda topic, title, msg, prio=3: d.told.append((topic, title, msg, prio))
+    d.send_frame = lambda info, path=None, why="": d.air.append(info) or True
+    d.serial = FakeSerial()
+    d.is_writer = None
+    queue = d.send_message
+    d.send_message = lambda to, text: (lambda r: Ids(r) if isinstance(r, list) else r)(queue(to, text))
+    return d
+
+
+class Ids(list):
+    """Message numbers, as send_message gives them; startswith is False, so a refusal check fails cleanly."""
+
+    def startswith(self, *a):
+        return False
+
+
+def msg(src, to, text, num=None):
+    return aprs.parse(src, "APRS", f":{to:<9}:{text}" + (f"{{{num}" if num else ""))
+
+
+def events(d):
+    return [json.loads(x) for x in open(aprs.MESSAGES)] if os.path.exists(aprs.MESSAGES) else []
+
+
+def exact_address_ack():
+    d = mk()
+    d._for_us(msg("W7XYZ", BASE, "to the bare call", 5))
+    check("no ack for a message to the bare call", d.air, [])
+    check("its line says it is not answered", d.lines[-1].endswith(f"to {BASE}, not answered by this station"), True)
+    check("its event has to and noack", (events(d)[-1]["to"], events(d)[-1].get("noack")), (BASE, True))
+    d._for_us(msg("W7XYZ", ME, "to this call", 6))
+    check("an ack for a message to this exact call", d.air, [":W7XYZ    :ack6"])
+    check("its event has to and no noack", (events(d)[-1]["to"], "noack" in events(d)[-1]), (ME, False))
+    d.on_frame(aprs.ax25_encode("W7XYZ", "APRS", [], f":{BASE + '-7':<9}:to my other radio{{8"))
+    check("another SSID heard: no ack", d.air, [":W7XYZ    :ack6"])
+    check("another SSID heard: kept with noack", (events(d)[-1]["to"], events(d)[-1].get("noack"), events(d)[-1]["via"]),
+          (BASE + "-7", True, "rf"))
+    check("another SSID heard: no notice", [t for t in d.told if "to my other radio" in t[2]], [])
+
+
+def valid_sender():
+    d = mk()
+    for src in ("N0CALL", ME, BASE, "W7XYZ-0", "NOTACALLSIGN", "BLN1AB"):
+        d._for_us(msg(src, ME, f"from {src}", 7))
+    check("no ack to a sender that is not a valid call, or is this station", d.air, [])
+    check("each said in the raw log", len([r for r in d.raws if r.startswith("Not acknowledged, not a sender")]), 6)
+
+
+def ack_caps():
+    d = mk()
+    for n in range(aprs.ACK_PER_SENDER + 3):
+        d._for_us(msg("W7AAA", ME, f"note {n}", n + 1))
+    check("at most 10 acks an hour to one sender", len(d.air), aprs.ACK_PER_SENDER)
+    check("past the cap: a raw-log line each", len([r for r in d.raws if "hourly acknowledgement cap" in r]), 3)
+    d.c.tick(aprs.HOUR + 1)
+    d._for_us(msg("W7AAA", ME, "an hour later", 99))
+    check("an hour later the sender gets one again", len(d.air), aprs.ACK_PER_SENDER + 1)
+    d = mk()
+    for s in range(15):
+        for n in range(aprs.ACK_PER_SENDER):
+            d._for_us(msg(f"W7A{s:02d}", ME, f"note {n}", n + 1))
+    check("at most 120 acks an hour in all", len(d.air), aprs.ACK_ALL)
+
+
+def internet_only_ack():
+    d = mk()
+    d._from_is(f"K7ABC>APRS,TCPIP*,qAC,T2TEST::{ME:<9}:from the web{{9")
+    check("an internet message with the link down: no ack on the air", d.air, [])
+    check("and the raw log says why", any("came by APRS-IS and the link is down" in r for r in d.raws), True)
+    d.is_writer = ISWriter()
+    d._from_is(f"K7ABC>APRS,TCPIP*,qAC,T2TEST::{ME:<9}:again{{10")
+    check("with the link up: the ack by APRS-IS only", (d.air, d.is_writer.lines), ([], [f"{ME}>APZ750,TCPIP*::K7ABC    :ack10"]))
+    d.transmit = False
+    d._from_is(f"K7ABC>APRS,TCPIP*,qAC,T2TEST::{ME:<9}:once more{{11")
+    check("transmit off stops internet acks too", len(d.is_writer.lines), 1)
+
+
+def auto_ack_off():
+    d = mk(auto_ack="off")
+    d._for_us(msg("W7XYZ", ME, "hello", 12))
+    check("auto_ack off: no ack", d.air, [])
+    check("auto_ack off: said in the log", d.lines[-1], "Not acknowledged, auto_ack is off: 12 from W7XYZ")
+    check("an unknown word means off", mk(auto_ack="onn").auto_ack, False)
+    check("on is on", mk().auto_ack, True)
+
+
+def ack_must_match():
+    d = mk()
+    ids = d.send_message("W7XYZ", "hello")
+    d._for_us(msg("K7ABC", ME, f"ack{ids[0]}"))
+    check("an ack from another station leaves the message waiting", ids[0] in d.outbox, True)
+    check("and says so", d.raws[-1], f"ack from K7ABC for {ids[0]} does not match, ignored")
+    d._for_us(msg("W7XYZ-9", ME, f"ack{ids[0]}"))
+    check("an ack from another SSID of the station leaves it waiting", ids[0] in d.outbox, True)
+    d._for_us(msg("W7XYZ", BASE, f"ack{ids[0]}"))
+    check("an ack to the bare call leaves it waiting", ids[0] in d.outbox, True)
+    d._for_us(msg("K7ABC", ME, f"rej{ids[0]}"))
+    check("a rej from another station leaves it waiting", ids[0] in d.outbox, True)
+    d._for_us(msg("W7XYZ", ME, f"ack{ids[0]}"))
+    check("the matching ack closes it", d.outbox, {})
+    check("and it is gone from the file", json.load(open(d.outbox_path))["entries"], {})
+
+
+def transmit_off_refused():
+    d = mk(transmit="off")
+    check("send with transmit off is refused", d.send_message("W7XYZ", "hello"), "Not queued: transmit is off.")
+    check("nothing queued for later", (d.outbox, events(d), d.state.get("msgno", 0)), ({}, [], 0))
+    check("nothing goes out when it comes on", (setattr(d, "transmit", True), d._outbox_pass(), d.air)[2], [])
+
+
+class Reader:
+    def __init__(self, line):
+        self.line = line
+
+    async def readline(self):
+        return self.line.encode()
+
+
+class Writer:
+    def __init__(self):
+        self.out = b""
+
+    def write(self, b):
+        self.out += b
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def control(d, line):
+    w = Writer()
+    asyncio.run(d._control(Reader(line + "\n"), w))
+    return w.out.decode().strip()
+
+
+def switches_saved():
+    d = mk()
+    open(aprs.CONF, "w").write("call = W7TST-2\ntransmit = on\nauto_ack = on\n")
+    check("the socket's transmit off answers", control(d, "transmit off"), "Transmitting is off.")
+    check("and is saved in aprs.conf", (d.transmit, aprs.load_conf(aprs.CONF)["transmit"]), (False, "off"))
+    check("the socket's auto_ack off answers", control(d, "auto_ack off"), "Auto ack is off.")
+    check("and is saved", (d.auto_ack, aprs.load_conf(aprs.CONF)["auto_ack"]), (False, "off"))
+    control(d, "transmit on")
+    check("transmit on is saved too", aprs.load_conf(aprs.CONF)["transmit"], "on")
+    status = control(d, "status")
+    check("status still says transmitting on, for aprschat", "transmitting on" in status, True)
+    check("status ends with the auto ack, after the digipeater", status.endswith("Digipeater off. Auto ack off."), True)
+
+
+def first_minute():
+    d = mk(started_ago=10)
+    d.send_message("W7XYZ", "hello")
+    d._outbox_pass()
+    d._for_us(msg("K7ABC", ME, "hi", 3))
+    check("nothing of its own in the first 60 seconds", d.air, [])
+    d.c.tick(51)
+    d._outbox_pass()
+    check("after the first minute it goes", [a.startswith(":W7XYZ    :hello{") for a in d.air], [True])
+
+
+def clock_plausible():
+    d = mk(state={"msgno": 4, "last_beacon": NOW + 1000})
+    d.send_message("W7XYZ", "hello")
+    d._outbox_pass()
+    d._outbox_pass()
+    check("a clock earlier than the saved state: nothing goes", d.air, [])
+    check("and it says why once", len([x for x in d.lines if "clock reads earlier" in x]), 1)
+    d._for_us(msg("K7ABC", ME, "hi", 3))
+    check("no ack either", d.air, [])
+    d.c.tick(1001)
+    d.outbox[next(iter(d.outbox))]["queued"] = d.c.wall      # still fresh, so expiry is not what stops it
+    d._outbox_pass()
+    check("once the clock is past it, it goes", len(d.air), 1)
+
+
+def expiry():
+    d = mk(transmit="on")
+    d.send_message("W7XYZ", "hello")
+    d.transmit = False
+    d.c.tick(aprs.EXPIRE + 1)
+    d._outbox_pass()
+    check("expired after 30 minutes, transmit off or on", d.outbox, {})
+    check("logged as expired", events(d)[-1]["state"], "expired")
+    check("and a notice at priority 3", d.told[-1][1:], ("APRS message to W7XYZ expired, not sent", "hello", 3))
+    d = mk()
+    d.send_message("W7XYZ", "from the future")
+    next(iter(d.outbox.values()))["queued"] = d.c.wall + 600
+    d._outbox_pass()
+    check("an entry queued in the future is expired", (d.outbox, d.air), ({}, []))
+
+
+def parts_together():
+    d = mk()
+    ids = d.send_message("W7XYZ", "word " * 20)
+    check("a long message is two parts of one group", (len(ids), {m["group"] for m in d.outbox.values()}), (2, {ids[0]}))
+    d.outbox[ids[1]]["queued"] -= aprs.EXPIRE + 1
+    d._outbox_pass()
+    check("when one part expires, the other goes with it", d.outbox, {})
+    check("one notice for the message", len([t for t in d.told if "expired" in t[1]]), 1)
+    d = mk()
+    ids = d.send_message("W7XYZ", "word " * 20)
+    for k in ids:
+        d.outbox[k].update(path="is", is_tries=aprs.IS_TRIES if k == ids[0] else 0, last_rf=0.0)
+    d.is_writer = ISWriter()
+    d._outbox_pass()
+    check("when one part fails, the other fails with it", (d.outbox, d.is_writer.lines), ({}, []))
+    check("both logged failed", [e["state"] for e in events(d)[-2:]], ["failed", "failed"])
+
+
+def message_cap():
+    d = mk()
+    for n in range(aprs.MSG_CAP):
+        d.send_message("W7XYZ", f"note {n}")
+    held = d.send_message("W7XYZ", "one too many")
+    check("the 61st in an hour is refused", held,
+          f"Not queued: 60 messages in the last hour, the limit. The next can go at {datetime.fromtimestamp(NOW + aprs.HOUR):%H:%M}.")
+    check("nothing of it queued", len(d.outbox), aprs.MSG_CAP)
+    d.c.tick(2 * aprs.HOUR, wall=False)
+    d.c.wall -= 7200                  # the wall clock steps back: its times are in the future, and still count
+    check("a clock stepped back does not reopen the cap", d.send_message("W7XYZ", "x").startswith("Not queued: 60"), True)
+    d = mk()
+    for n in range(aprs.MSG_CAP):
+        d.send_message("W7XYZ", f"note {n}")
+    d.outbox.clear()
+    d.c.wall += 2 * aprs.HOUR         # the wall clock steps forward; the running process knows better
+    check("the monotonic count holds the cap", d.send_message("W7XYZ", "x").startswith("Not queued: 60"), True)
+    d = mk()
+    for n in range(aprs.MSG_CAP - 1):
+        d.send_message("W7XYZ", f"note {n}")
+    check("a two-part message with one place left is refused whole",
+          (d.send_message("W7XYZ", "word " * 20).startswith("Not queued: 60"), len(d.outbox)), (True, aprs.MSG_CAP - 1))
+
+
+def bad_outbox():
+    folder = tempfile.mkdtemp(prefix="d750-aprs-test-")
+    folders.append(folder)
+    d = mk(folder)
+    open(d.outbox_path, "w").write("{not json")
+    d._load_outbox()
+    bad = [f for f in os.listdir(folder) if f.endswith(".bad")]
+    check("an outbox file that does not parse is kept as .bad", len(bad), 1)
+    check("with what it held", open(os.path.join(folder, bad[0])).read(), "{not json")
+    check("the list starts empty", d.outbox, {})
+    check("the cap counts as full", d.send_message("W7XYZ", "hello").startswith("Not queued: 60"), True)
+    check("one notice", len([t for t in d.told if "unreadable" in t[1]]), 1)
+    d2 = mk(folder)
+    d2._load_outbox()
+    check("a restart keeps the cap full", d2.send_message("W7XYZ", "hello").startswith("Not queued: 60"), True)
+    open(d2.outbox_path, "w").write('{"version": 2, "entries": {}, "cap": []}')
+    d2._load_outbox()
+    check("another version is kept aside too, never deleted", len([f for f in os.listdir(folder) if f.endswith(".bad")]), 2)
+    d2.c.tick(aprs.HOUR + 1)
+    check("an hour later it queues", isinstance(d2.send_message("W7XYZ", "hello"), list), True)
+
+
+def second_daemon():
+    folder = tempfile.mkdtemp(prefix="d750-aprs-test-")
+    folders.append(folder)
+    d1 = mk(folder)
+    check("the first daemon takes the lock", d1.take_lock(), True)
+    d2 = mk(folder)
+    opened = []
+
+    def past_the_lock():
+        opened.append("outbox")
+        raise RuntimeError("went past the lock")
+
+    d2._load_outbox = past_the_lock            # the first step after the lock; nothing is opened before it
+    try:
+        asyncio.run(d2.run())
+        stopped = None
+    except SystemExit as e:
+        stopped = e.code
+    except RuntimeError as e:
+        stopped = str(e)
+    check("a second daemon stops with exit 1", stopped, 1)
+    check("and says why", d2.lines, [aprs.LOCKED_WORDS])
+    check("having read nothing and opened no socket or port", opened, [])
+    os.close(d1.lock_fd)
+
+
+def save_before_send():
+    d = mk(state={"msgno": 500})
+    seen = []
+
+    def air(info, path=None, why=""):
+        entry = json.load(open(d.outbox_path))["entries"]
+        seen.append((json.load(open(aprs.STATE))["msgno"], {k: m["tries"] for k, m in entry.items()}))
+        return True
+
+    d.send_frame = air
+    ids = d.send_message("W7XYZ", "hello")
+    d._outbox_pass()
+    check("the number and the try are saved before the frame goes", seen, [(int(ids[0]), {ids[0]: 1})])
+    d.state["msgno"] = 0
+    check("a new number is past every number waiting", d.send_message("W7XYZ", "next")[0], str(int(ids[0]) + 1))
+
+
+def tnc_rule():
+    d = mk()
+    d.is_writer = ISWriter()
+    d.serial = None
+    d.send_message("W7XYZ", "hello")
+    d._outbox_pass()
+    d.c.tick(30)
+    d._outbox_pass()
+    check("the TNC down under a minute: the message waits for the radio",
+          (next(iter(d.outbox.values()))["path"], d.is_writer.lines), ("rf", []))
+    d.serial = FakeSerial()
+    d._outbox_pass()
+    check("a short drop does not move it", (next(iter(d.outbox.values()))["path"], len(d.air)), ("rf", 1))
+    d = mk()
+    d.is_writer = ISWriter()
+    d.serial = None
+    ids = d.send_message("W7XYZ", "hello")
+    d._outbox_pass()
+    d.c.tick(aprs.TNC_DOWN)
+    d._outbox_pass()
+    check("down a minute: it goes by APRS-IS", d.is_writer.lines, [f"{ME}>APZ750,TCPIP*::W7XYZ    :hello{{{ids[0]}"])
+    check("the sent event says try 1 of 3 by internet",
+          {k: events(d)[-1][k] for k in ("state", "tries", "of", "via")}, {"state": "sent", "tries": 1, "of": 3, "via": "is"})
+    d.serial = FakeSerial()
+    d.c.tick(aprs.IS_GAP)
+    d._outbox_pass()
+    check("never back to the radio", (d.air, len(d.is_writer.lines)), ([], 2))
+    d.c.tick(aprs.IS_GAP)
+    d._outbox_pass()
+    d.c.tick(aprs.IS_GAP)
+    d._outbox_pass()
+    check("three internet tries, then it fails", (len(d.is_writer.lines), d.outbox, events(d)[-1]["state"]), (3, {}, "failed"))
+    d = mk()
+    d.is_writer = ISWriter()
+    ids = d.send_message("W7XYZ", "hello")
+    for wait in (0,) + aprs.RF_WAITS:
+        d.c.tick(wait)
+        d._outbox_pass()
+    check("five radio tries at 0, 30, 90, 210 and 450 seconds, then APRS-IS", (len(d.air), len(d.is_writer.lines)), (5, 1))
+    check("the radio's sent events say of 5", [(e["tries"], e["of"], e["via"]) for e in events(d) if e.get("state") == "sent"][:2],
+          [(1, 5, "rf"), (2, 5, "rf")])
+
+
+def rf_then_is_gap():
+    d = mk()
+    d.is_writer = ISWriter()
+    ids = d.send_message("W7XYZ", "hello")
+    d.outbox[ids[0]].update(path="is", last_rf=d.c.wall - 10)
+    d._outbox_pass()
+    check("no internet try within 30 seconds of a radio try", d.is_writer.lines, [])
+    d.c.tick(21)
+    d._outbox_pass()
+    check("after 30 seconds it goes", len(d.is_writer.lines), 1)
+
+
+def destinations():
+    check("call signs", [aprs.valid_call(x) for x in ("w7xyz", "W7XYZ-15", "W7XYZ-", "W7XYZ-0", "W7XYZ-16", "W7XYZ-²",
+                                                    "W7XÝZ", "N0CALL", "N0CALL-7", "BLN1", "NWS7AB", "ABC", "123",
+                                                    "W7XYZ-07", "AB", "W7XYZAB", None, "w7xız")],
+          ["W7XYZ", "W7XYZ-15", None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None])
+    d = mk()
+    for to in (ME, BASE, "w7tst-2", "BLN1", "W7XYZ-²", "not a call"):
+        check(f"send to {to!r} refused", d.send_message(to, "hi"), "Not queued: that is not a call sign this station sends to.")
+    check("another of this station's SSIDs is allowed", isinstance(d.send_message(BASE + "-7", "hi"), list), True)
+    check("another station's bare call is allowed", isinstance(d.send_message("W7XYZ", "hi"), list), True)
+
+
+def raw_log_clean():
+    d = mk()
+    d.raw = aprs.Daemon.raw.__get__(d)
+    d.on_frame(aprs.ax25_encode("W7XYZ", "APRS", [], ">hi\n12:00:00 RX FAKE1>APRS:>forged\rx\x85y"))
+    files = [f for f in os.listdir(d.folder) if f.endswith(".raw")]
+    text = open(os.path.join(d.folder, files[0]), encoding="utf-8").read()
+    check("a packet with line breaks is one line in the raw log", text.count("\n"), 1)
+    check("its control characters are spaces", " 12:00:00 RX FAKE1" in text and "\r" not in text and "\x85" not in text, True)
+
+
+def state_command():
+    d = mk()
+    d.send_message("W7XYZ", "hello")
+    before = (dict(d.outbox), d.transmit, list(d.air))
+    s = json.loads(control(d, "state"))
+    check("state is one JSON line with capability 1",
+          (s["capability"], s["transmit"], s["auto_ack"], s["waiting"], s["sent_last_hour"], s["cap"], s["starting"], s["clock_ok"]),
+          (1, True, True, 1, 1, 60, False, True))
+    check("state changes nothing and sends nothing", (dict(d.outbox), d.transmit, list(d.air)), before)
+
+
+def pushes_and_seen():
+    d = mk()
+    for n in range(aprs.PUSH_CAP + 5):
+        d._for_us(msg(f"W7B{n:02d}", BASE, f"flood {n}"))
+    check("at most 20 message notices an hour", len(d.told), aprs.PUSH_CAP)
+    d._for_us(msg("W7XYZ", BASE, "same"))
+    d.c.tick(aprs.SEEN_KEEP + 1)
+    d._for_us(msg("W7XYZ", BASE, "other"))
+    check("old seen messages are dropped", (("W7XYZ", BASE, None, "same") in d.seen_msgs, len(d.seen_msgs)), (False, 1))
+
+
+# ---------------------------------------------------------------- the rulings after the safety review
+import contextlib
+import io
+import socket
+import threading
+
+
+def failing(*a, **k):
+    raise PermissionError("aprs.conf is read-only in this test")
+
+
+def cli_off_first():
+    """Ruling 1: transmit off and auto_ack off tell the engine first, then save; a failed save is said."""
+    real_control, real_set = aprs.control, aprs.set_conf
+    for key in ("transmit", "auto_ack"):
+        order = []
+        aprs.control = lambda line: order.append(("told", line)) or 0
+        aprs.set_conf = lambda *a, **k: (order.append(("saved", a[0])), failing())
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = aprs.main([key, "off"])
+        except Exception as e:
+            code = f"raised {type(e).__name__}"
+        check(f"command line {key} off: the engine is told first", order, [("told", f"{key} off"), ("saved", key)])
+        check(f"command line {key} off: a failed save exits 1 and says so", (code, "A restart would read the old value." in out.getvalue()),
+              (1, True))
+        order.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = aprs.main([key, "on"])
+        check(f"command line {key} on: a failed save leaves the engine untold", (code, [o for o in order if o[0] == "told"]), (1, []))
+    aprs.control, aprs.set_conf = real_control, real_set
+
+
+def is_copies_held():
+    """Ruling 2: transmit off holds back the status message's APRS-IS copy and the beacon's APRS-IS fallback."""
+    d = mk(transmit="off", status="Fill-in digipeater", lat="45.5", lon="-122.7")
+    d.send_frame = aprs.Daemon.send_frame.__get__(d)
+    d.is_writer = ISWriter()
+    check("announce with transmit off: nothing", (d.announce("by hand"), d.is_writer.lines), (False, []))
+    check("the socket's announce says so", control(d, "announce"), "No status sent: set status in aprs.conf, and transmit must be on.")
+    d.conf["aprsis_beacon"] = "fallback"
+    d.beacon_watch = 7.0
+    d._beacon_check(7.0)
+    check("the beacon's APRS-IS fallback with transmit off: nothing", d.is_writer.lines, [])
+
+
+def own_transmit_checks():
+    """Ruling 3: the APRS-IS try, and the radio try, check transmit themselves."""
+    d = mk()
+    ids = d.send_message("W7XYZ", "hello")
+    d.transmit = False                         # straight in memory: only the try's own check can stop it
+    d.serial = None
+    d.is_writer = ISWriter()
+    m = d.outbox[ids[0]]
+    m["path"] = "is"
+    d._try_is(ids[0], m, d.c.wall)
+    check("the APRS-IS try with transmit off sends nothing", (d.is_writer.lines, m["is_tries"]), ([], 0))
+    m["path"] = "rf"
+    d._try_rf(ids[0], m, d.c.wall, d.c.m)
+    check("the radio try with transmit off sends nothing", (d.air, m["tries"]), ([], 0))
+    d._outbox_pass()
+    check("and the pass sends nothing either", (d.air, d.is_writer.lines), ([], []))
+
+
+def save_fail_not_queued():
+    """Ruling 4: a send whose save fails is not queued; the command line's send never hangs."""
+    for which in ("_save_outbox", "_save_state"):
+        d = mk()
+        real = getattr(d, which)
+        calls = []
+
+        def once(*a, real=real, calls=calls):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("disk full in this test")
+            return real(*a)
+
+        setattr(d, which, once)
+        reply = control(d, "send W7XYZ hello")
+        word = "outbox" if which == "_save_outbox" else "state"
+        check(f"a failed {word} save: the reply says not queued", reply, f"Not queued: the {word} file could not be saved.")
+        check(f"a failed {word} save: nothing waits", (d.outbox, d.cap_times), ({}, []))
+        d._outbox_pass()
+        check(f"a failed {word} save: nothing goes on the next pass", d.air, [])
+    folder = tempfile.mkdtemp(prefix="d750-aprs-test-")
+    folders.append(folder)
+    path = os.path.join(folder, "silent.sock")
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(path)
+    srv.listen(1)
+    threading.Thread(target=lambda: (srv.accept(), time.sleep(30)), daemon=True).start()
+    real_sock, real_wait = aprs.SOCK, aprs.CONTROL_TIMEOUT
+    aprs.SOCK, aprs.CONTROL_TIMEOUT = path, 0.5
+    result, out = [], io.StringIO()
+
+    def ask():
+        with contextlib.redirect_stdout(out):
+            result.append(aprs.control("send W7XYZ hello"))
+
+    real_stdout = sys.stdout
+    t = threading.Thread(target=ask, daemon=True)
+    t.start()
+    t.join(5)
+    sys.stdout = real_stdout                   # put back even when the thread is still stuck in its redirect
+    aprs.SOCK, aprs.CONTROL_TIMEOUT = real_sock, real_wait
+    check("the command line's send gives up on a silent daemon", (result, "No answer from the d750-aprs daemon" in out.getvalue()),
+          ([1], True))
+
+
+def timers_go_on():
+    """Ruling 5: an error in a pass is caught, logged once, one notice, and the loop goes on."""
+    d = mk()
+    beats, passes, sleeps = [], [], []
+    d._beat_pass = lambda beat: beats.append(1)
+
+    def broken():
+        passes.append(1)
+        raise RuntimeError("a pass that fails")
+
+    d._outbox_pass = broken
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) >= 3:
+            raise asyncio.CancelledError()
+
+    d._sleep = sleep
+    try:
+        asyncio.run(d._timers())
+    except asyncio.CancelledError:
+        pass
+    check("the timer loop goes on after an error", (len(beats), len(passes)), (3, 3))
+    check("logged once", len([x for x in d.lines if "timer pass failed" in x]), 1)
+    check("one notice", len([t for t in d.told if "timer pass failed" in t[1]]), 1)
+
+
+def transmit_off_expires():
+    """Ruling 6: turning transmit off expires every waiting message; the reply says how many."""
+    d = mk()
+    d.send_message("W7XYZ", "one")
+    d.send_message("K7ABC", "word " * 20)
+    check("transmit off expires them, and says how many", control(d, "transmit off"), "Transmitting is off. 2 waiting messages expired.")
+    check("nothing waits", d.outbox, {})
+    check("each part logged expired", [e["state"] for e in events(d)].count("expired"), 3)
+    control(d, "transmit on")
+    d.c.tick(1200)
+    d._outbox_pass()
+    check("nothing goes when transmit comes back on", d.air, [])
+    d = mk()
+    d.send_message("W7XYZ", "one")
+    d.transmit = False                         # however it went off, as when the daemon starts with it off
+    d._outbox_pass()
+    check("the pass expires everything while transmit is off", d.outbox, {})
+
+
+def outbox_entries_checked():
+    """Ruling 7: each entry in the outbox file is checked as a send is; one that fails never goes."""
+    folder = tempfile.mkdtemp(prefix="d750-aprs-test-")
+    folders.append(folder)
+    d = mk(folder)
+
+    def entry(to, text, num):
+        return {"to": to, "text": text, "group": num, "part": 1, "parts": 1, "tries": 0, "path": "rf", "is_tries": 0,
+                "next": NOW - 10, "queued": NOW - 10, "last_rf": 0.0}
+
+    entries = {"1": entry("BLN1", "to a bulletin", "1"), "2": entry("W7XYZ", "two\nlines", "2"),
+               "3": entry("W7XYZ", "a|b", "3"), "4": entry(ME, "to myself", "4"), "5": entry("W7XYZ", "fine", "5")}
+    json.dump({"version": 1, "entries": entries, "cap": [], "cap_full_until": 0.0}, open(d.outbox_path, "w"))
+    d._load_outbox()
+    check("only the entry a send would make is kept", sorted(d.outbox), ["5"])
+    check("the others are logged expired", sorted(e["id"] for e in events(d) if e["state"] == "expired"), ["1", "2", "3", "4"])
+    check("and said", len([x for x in d.lines if "not a message this station sends" in x]), 4)
+    d.is_writer = ISWriter()
+    d._outbox_pass()
+    check("only the good one goes", [a.split("{")[0] for a in d.air], [":W7XYZ    :fine"])
+
+
+def socket_off_save_fails():
+    """Ruling 8: transmit off through the socket is off at once, even when the save fails."""
+    real_set = aprs.set_conf
+    aprs.set_conf = failing
+    for key, word in (("transmit", "Transmitting"), ("auto_ack", "Auto ack")):
+        d = mk()
+        reply = control(d, f"{key} off")
+        check(f"socket {key} off with a failed save: off at once", getattr(d, key), False)
+        check(f"and the reply says the save failed", reply,
+              f"{word} is off, but aprs.conf could not be saved: a restart would read the old value.")
+        d = mk(**{key: "off"})
+        reply = control(d, f"{key} on")
+        check(f"socket {key} on with a failed save stays off", (getattr(d, key), reply), (False, f"{word} stays off: aprs.conf could not be saved."))
+    aprs.set_conf = real_set
+
+
+for g in (exact_address_ack, valid_sender, ack_caps, internet_only_ack, auto_ack_off, ack_must_match, transmit_off_refused,
+          switches_saved, first_minute, clock_plausible, expiry, parts_together, message_cap, bad_outbox, second_daemon,
+          save_before_send, tnc_rule, rf_then_is_gap, destinations, raw_log_clean, state_command, pushes_and_seen,
+          cli_off_first, is_copies_held, own_transmit_checks, save_fail_not_queued, timers_go_on, transmit_off_expires,
+          outbox_entries_checked, socket_off_save_fails):
+    group(g)
+import shutil
+for folder in folders:
+    shutil.rmtree(folder, ignore_errors=True)
 
 print(f"{passed} passed, {failed} failed.")
 sys.exit(1 if failed else 0)

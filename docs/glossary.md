@@ -44,7 +44,8 @@ not encyclopedia entries.
 ## I
 
 - iGate: An Internet gateway. It passes packets the radio hears to APRS-IS. `d750-aprs igate on`
-  makes a receive-only iGate, which never sends anything from the internet out on the air.
+  makes an iGate, which never sends anything from the internet out on the air. It also sends this
+  station's own messages and acknowledgements to APRS-IS when needed.
 
 ## K
 

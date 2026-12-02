@@ -93,19 +93,21 @@ This transmits on the air. Nothing transmits until you turn it on, and d750-aprs
 
 ```sh
 d750-aprs transmit on
-d750-aprs send N0CALL-7 "Crows on the wire again"
+d750-aprs send W7XYZ-7 "Crows on the wire again"
 d750-aprs last 20
 d750-aprs transmit off
 ```
 
 The message is retried until the other station acknowledges it. The last command stops every
-transmission again. For a conversation, use `aprschat --line N0CALL-7`. Details are on the
-[aprschat](aprschat.md) and [d750-aprs](aprs.md) pages.
+transmission again. For a conversation, use `aprschat --line W7XYZ-7`; to read messages line by
+line, use `aprs-mail`. Details are on the [aprschat](aprschat.md), [aprs-mail](aprs-mail.md) and
+[d750-aprs](aprs.md) pages.
 
-## Become a receive-only iGate
+## Become an iGate
 
 This does not transmit what it gates. It passes packets the radio hears to the APRS-IS network, and
-never sends anything from the internet out on the air.
+never sends anything from the internet out on the air. Through the same login it sends this
+station's own messages and acknowledgements to APRS-IS when needed.
 
 ```sh
 d750-aprs igate on

@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- Changed in d750-aprs: an acknowledgement goes out only for a message to this exact call, SSID
+  included, to a sender with a valid call, with the new `auto_ack` on, at most 10 an hour to one
+  sender and 120 in all. A message that came by APRS-IS is acknowledged by APRS-IS only; with the
+  link down, not at all (it used to fall back to the radio). A message to the bare call is logged and
+  noticed, never acknowledged; one heard for another of your SSIDs is written to the history, never
+  acknowledged or noticed.
+- Changed in d750-aprs: `send` with transmit off is refused, "Not queued: transmit is off.", and
+  nothing is queued for later (it used to wait). Also refused: a destination that is not a call sign
+  or is this station's exact or bare call, and past 60 messages an hour, counted by the wall clock
+  and by the running process both.
+- New in d750-aprs: the waiting messages are kept in `aprs-outbox.json`, written whole and synced,
+  under a lock that lets only one daemon run. A file that cannot be read is kept aside as `.bad`,
+  and new messages are refused for an hour. Nothing of the station's own goes out in the first 60
+  seconds after a start, or while the clock reads earlier than the saved state. No try starts later
+  than 30 minutes after a message was queued; the parts of a long message expire and fail together.
+  When the radio tries are spent, or the TNC has been down 60 seconds, a message goes by APRS-IS,
+  3 tries, and never back to the radio. An acknowledgement must match the sender and the number.
+- New in d750-aprs: `auto_ack` (`d750-aprs auto_ack on|off`), the read-only `state` command, and
+  " Auto ack on." at the end of the status sentence. The socket's `transmit` and `auto_ack` save
+  to `aprs.conf`. Control characters from the air are written as spaces in the logs. Message
+  notices are at most 20 an hour. Each `sent` event says `of` and `via`, and aprschat reads them.
+- Changed in d750-aprs, after the safety review: `transmit off` and `auto_ack off` on the command
+  line tell the daemon first and then save, and say plainly when the save fails. Transmit off also
+  holds back the status message's APRS-IS copy and the beacon's APRS-IS fallback, and expires every
+  waiting message, with the count in the reply. A send whose save fails is not queued. Every
+  subcommand waits at most 15 seconds for the daemon. An error in the timer loop is logged once and
+  sent as one notice, and beacons, expiry and heartbeats go on. Outbox entries are checked on load
+  as a send is; one that fails is expired and never sent.
+- Changed: one `valid_call` for d750-aprs, aprschat and aprs-mail: ASCII only, SSID 1 to 15 with no
+  leading zero, N0CALL and bulletin names refused.
+- New: `aprs-mail`, the APRS mailbox, line by line like a BBS, for a screen reader and a Braille
+  display over SSH. Reading needs nothing new; sending stays locked until d750-aprs answers
+  `state`, and needs a terminal, a preview and a typed `yes`. New test `tests/aprs-mail-test.py`,
+  run by the workflow.
+
 - Changed: d750d's command port refuses a whole line that holds anything but letters, digits, the
   space and `, . - / +` (a carriage return inside a line, a semicolon and every control character
   among them), a line that starts with a digit, and a line over 512 characters, each with its own ERR

@@ -139,7 +139,16 @@ subcommands `transmit`, `digi` and `igate` change their own lines for you.
 
 - `transmit`: `on` (also `yes` or `true`) allows beacons, messages, acknowledgements, the digipeater
   and KISS programs to transmit. Anything else is off. Default: `off`. Change it with
-  `d750-aprs transmit on`.
+  `d750-aprs transmit on`. The socket's `transmit` command, which other programs use, saves it here
+  too, so a restart keeps it. With it off, `send` is refused and nothing is queued for later, and
+  turning it off expires every message still waiting. Off takes effect in the running daemon first,
+  even when this file cannot be written; on takes effect only once it is saved. With it off, nothing
+  of the station's own goes to APRS-IS either: messages, acknowledgements, the status message and
+  the beacon's `fallback` copy.
+- `auto_ack`: `on` acknowledges messages addressed to this station's exact call, with its SSID.
+  Any other word is off, and the log says which word it read at the start. Default: `on`. Change it
+  with `d750-aprs auto_ack off`; the socket's `auto_ack` saves it here too. A message to the bare
+  call, or to another of your SSIDs, is never acknowledged.
 
 ### KISS programs and the TNC
 
@@ -154,7 +163,9 @@ These three are sent to the TNC every time d750-aprs connects to it.
 ### The iGate
 
 - `igate`: `rx`, `on` or `yes` passes what the radio hears to APRS-IS. Anything else is off.
-  Default: `off`. Change it with `d750-aprs igate on`, which writes `rx`.
+  Default: `off`. Change it with `d750-aprs igate on`, which writes `rx`. Through the same login,
+  d750-aprs sends this station's own messages and acknowledgements to APRS-IS when needed: the
+  acknowledgement for a message that came by APRS-IS, and a message the radio could not deliver.
 - `aprsis_server`: the APRS-IS server, `host:port`. Default: `noam.aprs2.net:14580`.
 - `aprsis_pass`: your APRS-IS passcode. Default: empty, and then nothing is gated. Keep the file
   readable by you only.
@@ -231,6 +242,11 @@ For the tools:
   relay](power-relay.md).
 - `APRSCHAT_MESSAGES`, `APRSCHAT_SOCK` and `APRSCHAT_STATE`: where aprschat reads the message
   history, talks to d750-aprs, and keeps its state. They exist for the tests.
+- `APRSMAIL_SOCK`, `APRSMAIL_LOGDIR`, `APRSMAIL_STATE` and `APRSMAIL_CONF`: the control socket, the
+  log folder (with `messages.jsonl` and the packet logs), the read marks file and the settings file
+  that aprs-mail uses. Defaults: d750-aprs's own, and `~/.local/state/d750ctrl/aprs-mail.json` for
+  the read marks. `APRSMAIL_TEST`, set to a folder, makes aprs-mail refuse to run unless every one
+  of those paths is in that folder. They exist for the tests.
 - `XDG_RUNTIME_DIR`: where d750-aprs puts its control socket, `d750-aprs.sock`. If it is not set,
   `~/.cache` is used.
 - `ESCDELAY`: how long curses waits after the Escape key. The rig screen sets it to 100 and aprschat

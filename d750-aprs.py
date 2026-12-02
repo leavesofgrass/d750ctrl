@@ -7,8 +7,18 @@ APRS messages, and shares the TNC with other programs on KISS TCP.
 Nothing transmits until transmitting is switched on. With it off, beacons,
 acknowledgements, messages and frames from KISS clients are all held back.
 
-As a receive-only iGate (igate = rx) it also passes what the radio hears to
-APRS-IS, by the usual rules, and never transmits anything from the internet.
+As an iGate (igate = rx) it also passes what the radio hears to APRS-IS, by
+the usual rules, and never transmits anything from the internet on the air.
+Through the same login it sends this station's own messages and
+acknowledgements to APRS-IS when needed: an acknowledgement for a message
+that came by APRS-IS, and a message the radio could not deliver.
+
+The station's own messages and acknowledgements have limits of their own:
+acknowledgements only for this exact call and per sender and per hour, 60
+messages an hour, nothing in the first minute after a start or while the
+clock reads earlier than the saved state, and nothing older than 30 minutes.
+The waiting messages are kept in aprs-outbox.json beside the state file, and
+one lock lets only one daemon run.
 """
 
 import asyncio
@@ -43,6 +53,23 @@ CHECK_AFTER = 120         # seconds after the radio comes back before the TNC re
 CYCLE_GAP = 1800          # at most one automatic power cycle in this many seconds
 RESTART_GAP = 180         # the TNC port back within this many seconds: the radio restarted, not switched off
 RESTART_FOLD = 120        # a second restart within this many seconds of the last is the same one: it dropped twice
+# The station's own messages and acknowledgements.
+HOUR = 3600
+START_HOLD = 60           # seconds after a start before any message or acknowledgement of its own goes out
+EXPIRE = 1800             # no try of a message starts later than this many seconds after it was queued
+RF_TRIES = 5              # radio tries, at 0, 30, 90, 210 and 450 seconds
+RF_WAITS = (30, 60, 120, 240, 480)   # the wait after radio try 1, 2, 3, 4 and 5
+IS_TRIES = 3              # APRS-IS tries, after the radio's
+IS_GAP = 60               # seconds between APRS-IS tries
+TNC_DOWN = 60             # seconds the TNC is down before a waiting message moves to APRS-IS
+RF_TO_IS = 30             # no APRS-IS try within this many seconds of the same message's last radio try
+MSG_CAP = 60              # messages queued in any hour, each part counted
+ACK_PER_SENDER = 10       # acknowledgements to one sender in any hour
+ACK_ALL = 120             # acknowledgements to all senders in any hour
+PUSH_CAP = 20             # message notices in any hour
+SEEN_KEEP = 1800          # seconds a message is remembered, so a repeat is not a new one
+LOCKED_WORDS = "Another d750-aprs daemon holds the lock. This one stops."
+REFUSED_NAMES = ("BLN", "NWS", "SKY", "CWA", "BOM")
 
 
 def radio_on_usb(vendor="2166"):
@@ -85,6 +112,31 @@ def span_words(seconds):
         return f"{m} min"
     return f"{m // 60} h" + (f" {m % 60} min" if m % 60 else "")
 
+
+def valid_call(text):
+    """A call sign in capitals, or None: ASCII only, a base of 3 to 6 letters and digits with at least one
+    of each, then optionally - and an SSID of 1 to 15 without a leading zero. N0CALL and names that start
+    BLN, NWS, SKY, CWA or BOM are refused. Never raises."""
+    if not isinstance(text, str):
+        return None
+    call = text.strip()
+    if not call.isascii():
+        return None
+    call = call.upper()
+    if not re.fullmatch(r"[A-Z0-9]{3,6}(?:-(?:[1-9]|1[0-5]))?", call):
+        return None
+    base = call.split("-")[0]
+    if not (any(c.isdigit() for c in base) and any(c.isalpha() for c in base)):
+        return None
+    if base == "N0CALL" or base.startswith(REFUSED_NAMES):
+        return None
+    return call
+
+
+def no_controls(text):
+    """Text with every control character (C0, DEL and C1) replaced by a space, so it stays one line."""
+    return "".join(" " if ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F else ch for ch in text)
+
 DEFAULTS = {
     "call": "N0CALL",
     "tnc": "/dev/d750-tnc",
@@ -95,6 +147,7 @@ DEFAULTS = {
     "path": "WIDE1-1,WIDE2-1",
     "interval": "30",
     "transmit": "off",
+    "auto_ack": "on",
     "kiss_listen": "127.0.0.1:8001",
     "units": "mi",
     "tocall": "APZ750",
@@ -795,12 +848,31 @@ class Daemon:
         self.home = (float(conf["lat"]), float(conf["lon"])) if conf["lat"] and conf["lon"] else None
         self.path = [p.strip() for p in conf["path"].split(",") if p.strip()]
         self.transmit = conf["transmit"].lower() in ("on", "yes", "true")
+        self.auto_ack_word = conf.get("auto_ack", DEFAULTS["auto_ack"])
+        self.auto_ack = self.auto_ack_word.strip().lower() == "on"     # any word but on means off
         self.kiss = KissReader()
         self.clients = set()
         self.serial = None
+        # Clocks, kept as attributes so the tests give their own: wall time, and one that never steps.
+        self.clock = time.time
+        self.mono = time.monotonic
+        self.started_mono = self.mono()
+        # The waiting list, on disk beside the state file. Loaded only after the lock is taken (run).
+        self.outbox_path = os.path.join(os.path.dirname(STATE), "aprs-outbox.json")
+        self.lock_fd = None
         self.outbox = {}
+        self.cap_times = []            # wall times of message numbers queued, kept in the outbox file
+        self.cap_mono = []             # the same, by this process's monotonic clock
+        self.cap_full_until = 0.0      # wall time: the cap counts as full until then (a bad outbox file)
+        self.cap_full_mono = None      # the same, monotonic
+        self.last_rf_mono = {}         # message number -> monotonic time of its last radio try
+        self.tnc_down_since = self.started_mono     # counted from the start when the TNC never came up
+        self.ack_times = []            # (monotonic time, sender) of each acknowledgement sent
+        self.push_times = []           # monotonic times of message notices
+        self.clock_said = False
         self.seen_msgs = {}
         self.state = self._load_state()
+        self.clock_floor = self._state_floor()
         self.last_beacon = float(self.state.get("last_beacon", 0.0))   # kept, so a restart keeps the schedule
         self.started = time.time()
         self.heard = 0
@@ -839,8 +911,120 @@ class Daemon:
 
     def _save_state(self):
         os.makedirs(os.path.dirname(STATE), exist_ok=True)
-        json.dump(self.state, open(STATE + ".tmp", "w"))
+        with open(STATE + ".tmp", "w") as f:
+            json.dump(self.state, f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(STATE + ".tmp", STATE)
+
+    def _state_floor(self):
+        """The newest time in aprs.json: a clock earlier than this is not plausible."""
+        times = [v for k, v in self.state.items() if k.startswith("last_") and isinstance(v, (int, float))]
+        return max(times, default=0.0)
+
+    # -- the lock and the waiting list on disk
+    def take_lock(self):
+        """An exclusive lock on the file beside the outbox, held while the daemon runs. False when another
+        daemon holds it; then this one must stop before it opens any port or socket."""
+        import fcntl
+        os.makedirs(os.path.dirname(self.outbox_path), exist_ok=True)
+        fd = os.open(self.outbox_path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        self.lock_fd = fd
+        return True
+
+    @staticmethod
+    def _entry_ok(k, m):
+        if not (isinstance(k, str) and k.isdigit() and isinstance(m, dict)):
+            return False
+        need = {"to": str, "text": str, "group": str, "part": int, "parts": int, "tries": int, "path": str,
+                "is_tries": int, "next": (int, float), "queued": (int, float), "last_rf": (int, float)}
+        return all(isinstance(m.get(f), t) and not isinstance(m.get(f), bool) for f, t in need.items()) and m["path"] in ("rf", "is")
+
+    def _load_outbox(self):
+        """Read aprs-outbox.json. A file that does not parse is renamed aside to a .bad name, never deleted;
+        the list starts empty and the cap counts as full for an hour."""
+        try:
+            raw = open(self.outbox_path, encoding="utf-8").read()
+        except FileNotFoundError:
+            return
+        except OSError:
+            raw = None
+        try:
+            data = json.loads(raw)
+            entries, cap = data["entries"], data["cap"]
+            if data.get("version") != 1 or not isinstance(entries, dict) or not isinstance(cap, list):
+                raise ValueError("not version 1")
+            if not all(self._entry_ok(k, m) for k, m in entries.items()):
+                raise ValueError("an entry is not whole")
+            if not all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in cap):
+                raise ValueError("a cap time is not a number")
+            full = data.get("cap_full_until", 0.0)
+            if not isinstance(full, (int, float)) or isinstance(full, bool):
+                raise ValueError("cap_full_until is not a number")
+        except Exception:
+            self._outbox_bad()
+            return
+        self.outbox, self.cap_times = entries, cap
+        now, mono = self.clock(), self.mono()
+        if full > now:
+            self.cap_full_until, self.cap_full_mono = full, mono + (full - now)
+        times = cap + [m["queued"] for m in entries.values()] + [m["last_rf"] for m in entries.values()]
+        self.clock_floor = max([self.clock_floor] + times)
+        # Each entry is checked as a send is: a destination this station sends to, and text exactly as the
+        # message cleaner leaves it (one line, no APRS characters, at most 67). One that fails never goes.
+        bad = sorted({m["group"] for m in entries.values() if not self._entry_sendable(m)})
+        for group in bad:
+            ids = sorted(k for k, m in self.outbox.items() if m["group"] == group)
+            gone = [self.outbox.pop(k) for k in ids]
+            for k, m in zip(ids, gone):
+                self.msg_event(dir="out", call=no_controls(m["to"])[:12], id=k, state="expired")
+            self.say(f"A waiting message to {no_controls(gone[0]['to'])[:12]} in the outbox file is not a message "
+                     f"this station sends: expired, not sent.")
+        if bad:
+            self._save_outbox()
+
+    def _entry_sendable(self, m):
+        call = valid_call(m["to"])
+        return (call == m["to"] and call not in (self.call, self.call.split("-")[0])
+                and message_parts(m["text"]) == [m["text"]])
+
+    def _outbox_bad(self):
+        now, mono = self.clock(), self.mono()
+        stamp = datetime.fromtimestamp(now).strftime("%Y%m%d-%H%M%S")
+        n, bad = 0, f"{self.outbox_path}.{stamp}.bad"
+        while os.path.exists(bad):                 # never replace an older .bad file
+            n += 1
+            bad = f"{self.outbox_path}.{stamp}-{n}.bad"
+        try:
+            os.rename(self.outbox_path, bad)
+            where = f"kept as {os.path.basename(bad)}"
+        except OSError:
+            where = "and could not be renamed"
+        self.outbox, self.cap_times, self.cap_mono = {}, [], []
+        self.cap_full_until, self.cap_full_mono = now + HOUR, mono + HOUR
+        self.say(f"The message outbox file could not be read, {where}. Starting with no waiting messages; "
+                 f"no new message is queued for 60 minutes.")
+        self.notify(self.conf["notify_topic"], "APRS outbox file unreadable",
+                    f"Kept aside, {where}. No waiting messages; no new message for 60 minutes.", 3)
+        self._save_outbox()
+
+    def _save_outbox(self):
+        """Write the waiting list: a temporary file, flushed and synced, then renamed. Owner only."""
+        data = {"version": 1, "entries": self.outbox, "cap": self.cap_times, "cap_full_until": self.cap_full_until}
+        os.makedirs(os.path.dirname(self.outbox_path), exist_ok=True)
+        tmp = self.outbox_path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.outbox_path)
 
     def push(self, what, msg, up=True):
         try:
@@ -857,16 +1041,18 @@ class Daemon:
 
     def say(self, line):
         now = datetime.now()
-        text = f"{now:%H:%M} {line}"
+        text = f"{now:%H:%M} {no_controls(line)}"
         print(text, flush=True)
         os.makedirs(LOGDIR, exist_ok=True)
         with open(os.path.join(LOGDIR, f"aprs-{now:%Y-%m-%d}.txt"), "a", encoding="utf-8") as f:
             f.write(text + "\n")
 
     def raw(self, line):
+        # Text from the air has its control characters made spaces, so no packet can forge a line here.
         now = datetime.now()
+        os.makedirs(LOGDIR, exist_ok=True)
         with open(os.path.join(LOGDIR, f"aprs-{now:%Y-%m-%d}.raw"), "a", encoding="utf-8") as f:
-            f.write(f"{now:%H:%M:%S} {line}\n")
+            f.write(f"{now:%H:%M:%S} {no_controls(line)}\n")
 
     # -- sending
     def send_frame(self, info, path=None, why=""):
@@ -902,7 +1088,7 @@ class Daemon:
 
     def msg_event(self, **event):
         """One line in the message history that aprschat reads: time, direction, call, and what happened."""
-        event = {"t": round(time.time(), 1), **event}
+        event = {"t": round(self.clock(), 1), **event}
         os.makedirs(LOGDIR, exist_ok=True)
         with open(MESSAGES, "a", encoding="utf-8") as f:
             f.write(json.dumps(event, ensure_ascii=False) + "\n")
@@ -914,7 +1100,7 @@ class Daemon:
             return False
         info = ">" + text
         sent = self.send_frame(info, why="the status message")
-        if self.is_writer:
+        if self.is_writer and self.transmit:          # transmit off holds back the APRS-IS copy too
             sent = self._is_send(f"{self.call}>{self.conf['tocall']},TCPIP*:{info}") or sent
         if sent:
             self.state["last_status"] = time.time()
@@ -922,27 +1108,145 @@ class Daemon:
             self.say(f"Status sent: {text}")
         return sent
 
+    def _next_msgno(self):
+        """One more than the larger of aprs.json's msgno and every number in the outbox, past 999 back to 1,
+        skipping numbers still waiting."""
+        nums = [int(k) for k in self.outbox if k.isdigit()]
+        n = max([int(self.state.get("msgno", 0) or 0)] + nums)
+        for _ in range(999):
+            n = n % 999 + 1
+            if str(n) not in self.outbox:
+                return n
+        return None
+
+    def _cap_used(self, now, mono):
+        """Message numbers queued in the last hour, the stricter of the wall clock and the monotonic count."""
+        self.cap_times = [t for t in self.cap_times if now - t < HOUR]      # a time in the future still counts
+        self.cap_mono = [t for t in self.cap_mono if mono - t < HOUR]
+        return max(len(self.cap_times), len(self.cap_mono))
+
+    def _cap_next(self, now, mono, n):
+        """None when n more message numbers fit in the cap; else the wall time when they would."""
+        holds = []
+        if self.cap_full_until and now < self.cap_full_until:
+            holds.append(self.cap_full_until)
+        if self.cap_full_mono is not None and mono < self.cap_full_mono:
+            holds.append(now + self.cap_full_mono - mono)
+        self._cap_used(now, mono)
+        if n > MSG_CAP:
+            holds.append(now + HOUR)
+        for times, here in ((sorted(self.cap_times), now), (sorted(self.cap_mono), mono)):
+            need = len(times) + n - MSG_CAP
+            if 0 < need <= len(times):
+                holds.append(now + times[need - 1] + HOUR - here)
+        return max(holds) if holds else None
+
     def send_message(self, to, text):
-        """Queue a message, in parts when it is long; the message numbers, one per part."""
-        ids = []
-        for part in message_parts(text):
-            self.state["msgno"] = self.state.get("msgno", 0) % 999 + 1
-            msgid = str(self.state["msgno"])
-            self.outbox[msgid] = {"to": to.upper(), "text": part, "tries": 0, "next": time.time()}
-            self.msg_event(dir="out", call=to.upper(), id=msgid, text=part, state="queued")
-            wait = "" if self.transmit else " It waits until transmitting is on."
-            self.say(f"Message to {to.upper()} queued: {part}.{wait}")
+        """Queue a message, in parts when it is long: the message numbers, one per part, or a refusal in
+        words. Nothing is queued with transmit off, to a name that is not a call sign, to this station's own
+        call or bare call, or past the cap of MSG_CAP an hour."""
+        if not self.transmit:
+            return "Not queued: transmit is off."
+        call = valid_call(to)
+        if not call or call in (self.call, self.call.split("-")[0]):
+            return "Not queued: that is not a call sign this station sends to."
+        parts = message_parts(text)
+        if not parts:
+            return "Nothing to send."
+        now, mono = self.clock(), self.mono()
+        held = self._cap_next(now, mono, len(parts))
+        if held is not None:
+            return (f"Not queued: {MSG_CAP} messages in the last hour, the limit. "
+                    f"The next can go at {datetime.fromtimestamp(held):%H:%M}.")
+        ids, group, msgno = [], None, self.state.get("msgno", 0)
+        for n, part in enumerate(parts, 1):
+            num = self._next_msgno()
+            if num is None:
+                for k in ids:
+                    self.outbox.pop(k, None)
+                del self.cap_times[len(self.cap_times) - len(ids):]
+                del self.cap_mono[len(self.cap_mono) - len(ids):]
+                self.state["msgno"] = msgno
+                return "Not queued: every message number is waiting."
+            self.state["msgno"] = num
+            msgid = str(num)
+            group = group or msgid
+            self.outbox[msgid] = {"to": call, "text": part, "group": group, "part": n, "parts": len(parts),
+                                  "tries": 0, "path": "rf", "is_tries": 0, "next": now, "queued": now, "last_rf": 0.0}
+            self.cap_times.append(now)
+            self.cap_mono.append(mono)
             ids.append(msgid)
-        self._save_state()
+        # The numbers and the entries are saved before anything goes out, so a crash never reuses a number.
+        # A save that fails takes the new entries out again: nothing unsaved is ever queued.
+        try:
+            self._save_state()
+        except Exception:
+            self.state["msgno"] = msgno
+            return self._unqueue(ids, "the state file could not be saved")
+        try:
+            self._save_outbox()
+        except Exception:
+            return self._unqueue(ids, "the outbox file could not be saved")
+        for msgid in ids:
+            m = self.outbox[msgid]
+            self.msg_event(dir="out", call=call, id=msgid, text=m["text"], state="queued")
+            self.say(f"Message to {call} queued: {m['text']}.")
         return ids
 
+    def _unqueue(self, ids, why):
+        for k in ids:
+            self.outbox.pop(k, None)
+        if ids:
+            del self.cap_times[len(self.cap_times) - len(ids):]
+            del self.cap_mono[len(self.cap_mono) - len(ids):]
+        self.say(f"Message not queued: {why}.")
+        return f"Not queued: {why}."
+
     def _ack(self, to, msgid, via="rf"):
-        """Acknowledge the way the message came: on the air, or through APRS-IS."""
-        info = f":{to.upper():<9}:ack{msgid}"
-        if via == "is" and self.is_writer:
-            self._is_send(f"{self.call}>{self.conf['tocall']},TCPIP*:{info}")
+        """Acknowledge the way the message came: on the air for the air, through APRS-IS for APRS-IS, never
+        the other way. Only to a valid sender, with auto_ack and transmit on, past the first minute, with a
+        plausible clock, and within the caps per sender and in all. True when it went."""
+        to = to.upper()
+        if not valid_call(to) or to in (self.call, self.call.split("-")[0]):
+            self.raw(f"Not acknowledged, not a sender this station answers: {msgid} from {to[:12]}")
+            return False
+        if not self.auto_ack:
+            self.say(f"Not acknowledged, auto_ack is off: {msgid} from {to}")
+            return False
+        if not self.transmit:
+            self.say(f"Held back, transmitting is off: the acknowledgement to {to}")
+            return False
+        mono = self.mono()
+        if mono - self.started_mono < START_HOLD or not self._clock_ok():
+            self.raw(f"Not acknowledged, the daemon is starting or the clock is not plausible: {msgid} from {to}")
+            return False
+        self.ack_times = [(t, c) for t, c in self.ack_times if mono - t < HOUR]
+        if (sum(1 for _, c in self.ack_times if c == to) >= ACK_PER_SENDER or len(self.ack_times) >= ACK_ALL):
+            self.raw(f"Not acknowledged, past the hourly acknowledgement cap: {msgid} from {to}")
+            return False
+        info = f":{to:<9}:ack{msgid}"
+        if via == "is":
+            if not self.is_writer:
+                self.raw(f"Not acknowledged, it came by APRS-IS and the link is down: {msgid} from {to}")
+                return False
+            sent = self._is_send(f"{self.call}>{self.conf['tocall']},TCPIP*:{info}")
         else:
-            self.send_frame(info, why=f"the acknowledgement to {to}")
+            sent = self.send_frame(info, why=f"the acknowledgement to {to}")
+        if sent:
+            self.ack_times.append((mono, to))
+        return sent
+
+    def _clock_ok(self, now=None):
+        """The clock is plausible: later than the newest time in the saved state. Said once while it is not."""
+        now = self.clock() if now is None else now
+        if now > self.clock_floor:
+            self.clock_said = False
+            return True
+        if not self.clock_said:
+            self.clock_said = True
+            self.say("The clock reads earlier than the station's saved state, so no message or acknowledgement "
+                     "of its own goes out until it is set.")
+        return False
 
     # -- receiving
     def on_frame(self, frame, from_client=None):
@@ -961,35 +1265,74 @@ class Daemon:
         if self.is_writer:
             self._gate(source, dest, digis, info)
         p = parse(source, dest, info)
-        if p["type"] in ("message", "ack", "rej") and p.get("to", "").upper() in (self.call, self.call.split("-")[0]):
+        to = p.get("to", "").upper()
+        base = self.call.split("-")[0]
+        if p["type"] in ("message", "ack", "rej") and to in (self.call, base):
             self._for_us(p)
             return
+        if p["type"] == "message" and to.startswith(base + "-"):
+            self._other_ssid(p)          # another of this station's SSIDs: kept, never answered, never pushed
         line = describe(p, digis, self.home, self.units, self.call)
         if line:
             self.say(line + (f", {note}" if note else ""))
 
+    def _seen(self, key):
+        """Whether a message was seen in the last SEEN_KEEP seconds; old keys are dropped on every message."""
+        now = self.clock()
+        self.seen_msgs = {k: t for k, t in self.seen_msgs.items() if 0 <= now - t <= SEEN_KEEP}
+        fresh = key not in self.seen_msgs
+        self.seen_msgs[key] = now
+        return not fresh
+
+    def _other_ssid(self, p):
+        src, to = p["source"].upper(), p["to"].upper()
+        if self._seen((src, to, p.get("id"), p["text"])):
+            return
+        self.msg_event(dir="in", call=src, id=p.get("id"), text=p["text"], via="rf", to=to, noack=True)
+
+    def _push_message(self, src, text):
+        """A notice for a message, at most PUSH_CAP an hour; past that it is logged only."""
+        mono = self.mono()
+        self.push_times = [t for t in self.push_times if mono - t < HOUR]
+        if len(self.push_times) >= PUSH_CAP:
+            self.raw(f"No notice for the message from {src}: {PUSH_CAP} notices in the last hour")
+            return
+        self.push_times.append(mono)
+        self.notify(self.conf["notify_topic"], f"APRS from {src}", text, 4)
+
     def _for_us(self, p, via="rf"):
         src = p["source"].upper()
+        to = p.get("to", "").upper()
         if p["type"] == "message":
-            key = (src, p.get("id"), p["text"])
-            fresh = key not in self.seen_msgs or time.time() - self.seen_msgs[key] > 1800
-            self.seen_msgs[key] = time.time()
-            if fresh:
-                self.say(f"Message from {src}{' through the internet' if via == 'is' else ''}: {p['text']}")
-                self.msg_event(dir="in", call=src, id=p.get("id"), text=p["text"], via=via)
-                self.notify(self.conf["notify_topic"], f"APRS from {src}", p["text"], 4)
-            if p.get("id"):
+            exact = to == self.call
+            if not self._seen((src, to, p.get("id"), p["text"])):
+                inet = " through the internet" if via == "is" else ""
+                if exact:
+                    self.say(f"Message from {src}{inet}: {p['text']}")
+                    self.msg_event(dir="in", call=src, id=p.get("id"), text=p["text"], via=via, to=to)
+                else:
+                    self.say(f"Message from {src}{inet}: {p['text']}. Sent to {to}, not answered by this station")
+                    self.msg_event(dir="in", call=src, id=p.get("id"), text=p["text"], via=via, to=to, noack=True)
+                self._push_message(src, p["text"])
+            if p.get("id") and exact:
                 self._ack(src, p["id"], via)
-        elif p["type"] == "ack":
-            m = self.outbox.pop(p["id"], None)
-            if m:
+        elif p["type"] in ("ack", "rej"):
+            m = self.outbox.get(p["id"])
+            if not m:
+                return
+            if to != self.call or src != m["to"]:
+                self.raw(f"{p['type']} from {src[:12]} for {p['id']} does not match, ignored")
+                return
+            self.outbox.pop(p["id"])
+            self.last_rf_mono.pop(p["id"], None)
+            self._save_outbox()
+            if p["type"] == "ack":
                 self.say(f"Message to {m['to']} acknowledged")
                 self.msg_event(dir="out", call=m["to"], id=p["id"], state="acked")
-        elif p["type"] == "rej":
-            m = self.outbox.pop(p["id"], None)
-            if m:
+            else:
                 self.say(f"Message to {m['to']} was refused")
                 self.msg_event(dir="out", call=m["to"], id=p["id"], state="rejected")
+                self._end_group(m["group"], "failed")      # the other parts go no further
 
     def _from_is(self, line):
         """A line from APRS-IS: a message, acknowledgement or refusal for us, sent through the internet."""
@@ -1221,7 +1564,8 @@ class Daemon:
             return
         self.beacon_watch = None
         usual = "That is usual here and says nothing about sending."
-        if self.conf["aprsis_beacon"].lower() == "fallback" and self.is_writer and self._is_send(self._direct_beacon()):
+        if (self.conf["aprsis_beacon"].lower() == "fallback" and self.transmit and self.is_writer
+                and self._is_send(self._direct_beacon())):
             self.say(f"No iGate passed our beacon to APRS-IS in {BEACON_WAIT} seconds. {usual} Sent it there directly.")
         else:
             self.say(f"No iGate passed our beacon to APRS-IS in {BEACON_WAIT} seconds. {usual}")
@@ -1356,8 +1700,20 @@ class Daemon:
 
     # -- the loops
     async def run(self):
+        # The lock comes before anything else: before the outbox is read, and before _start_servers unlinks
+        # the control socket. A second daemon stops here, having opened no port and no socket.
+        if self.lock_fd is None and not self.take_lock():
+            self.say(LOCKED_WORDS)
+            raise SystemExit(1)
+        self._load_outbox()
         import serial
+        self.started, self.started_mono = time.time(), self.mono()
+        self.tnc_down_since = self.started_mono
         self.say(f"d750-aprs for {self.call} starting. Transmitting is {'on' if self.transmit else 'off'}.")
+        self.say(f"Auto ack is {'on' if self.auto_ack else 'off'}: aprs.conf says auto_ack = {self.auto_ack_word.strip()[:20] or 'nothing'}.")
+        if self.outbox:
+            self.say(f"{len(self.outbox)} messages waiting from before the start; none goes out in the first "
+                     f"{START_HOLD} seconds.")
         await self._start_servers()
         asyncio.get_running_loop().create_task(self._timers())
         if self.igate:
@@ -1446,46 +1802,198 @@ class Daemon:
             self.say("Lost the TNC port: the radio was switched off, or restarted. Trying again in 10 seconds.")
             await asyncio.sleep(10)
 
+    async def _sleep(self, seconds):
+        await asyncio.sleep(seconds)
+
     async def _timers(self):
-        interval = max(10, int(self.conf["interval"])) * 60
-        beat = 0.0
+        """Beacons, the status message, heartbeats and the waiting list, every 5 seconds. An error in one pass
+        is caught, logged once and sent as one notice, and the loop goes on: it never ends in silence."""
+        beat = [0.0]
         while True:
-            now = time.time()
-            if now - beat >= HEARTBEAT:
-                beat = now
-                if self.serial:
-                    self.push("tnc", f"TNC connected, {self.heard} heard")
-                elif self.radio_off():
-                    # Switched off, at night say: the radio's monitors stay up and say so, instead of alarming.
-                    off = f"radio off since {datetime.fromtimestamp(self.radio_off_since):%H:%M}"
-                    for what in ("tnc", "heard", "beacon"):
-                        self.push(what, off)
-                if self.is_writer:
-                    self.push("igate", f"server {self.is_server}, {self.gated} gated")
-            if self.transmit and self.home and self.serial:
-                # Due by the kept time of the last beacon; 20 seconds after a start to let the TNC settle.
-                if now - self.last_beacon >= interval and now - self.started > 20:
-                    self.beacon()
-                every = max(30, int(self.conf["status_interval"] or 360)) * 60
-                if self.conf["status"].strip() and now - self.state.get("last_status", 0) >= every and now - self.started > 40:
-                    self.announce()
-            for msgid, m in list(self.outbox.items()):
-                if self.transmit and now >= m["next"]:
-                    if m["tries"] >= 5:
-                        self.outbox.pop(msgid)
-                        self.say(f"Message to {m['to']} was not acknowledged after 5 tries")
-                        self.msg_event(dir="out", call=m["to"], id=msgid, state="failed")
-                        self.notify(self.conf["notify_topic"], f"APRS message to {m['to']} not acknowledged",
-                                    f"After 5 tries: {m['text']}", 3)
-                        continue
-                    if self.send_frame(message_info(m["to"], m["text"], msgid), why=f"the message to {m['to']}"):
-                        m["tries"] += 1
-                        m["next"] = now + 30 * (2 ** (m["tries"] - 1))
-                        self.say(f"Message to {m['to']} sent, try {m['tries']}")
-                        self.msg_event(dir="out", call=m["to"], id=msgid, state="sent", tries=m["tries"])
-                    else:
-                        m["next"] = now + 60
-            await asyncio.sleep(5)
+            ok = True
+            for part in (lambda: self._beat_pass(beat), self._outbox_pass):     # each on its own, so one
+                try:                                                            # failing stops neither
+                    part()
+                except Exception as e:
+                    ok = False
+                    self._timer_fault(e)
+            if ok:
+                self.timer_fault = None
+            await self._sleep(5)
+
+    def _timer_fault(self, e):
+        what = f"{type(e).__name__}: {e}"[:120]
+        if getattr(self, "timer_fault", None) is None:
+            self.timer_fault = what
+            self.say(f"The timer pass failed and goes on every 5 seconds: {what}")
+            mono = self.mono()
+            if mono - getattr(self, "timer_notice_mono", -HOUR - 1) > HOUR:      # at most one notice an hour
+                self.timer_notice_mono = mono
+                self.notify("alerts", "d750-aprs timer pass failed", f"{what}. Beacons and expiry go on trying.", 4)
+
+    def _beat_pass(self, beat):
+        """Heartbeats, the beacon and the status message, when due."""
+        interval = max(10, int(self.conf["interval"])) * 60
+        now = time.time()
+        if now - beat[0] >= HEARTBEAT:
+            beat[0] = now
+            if self.serial:
+                self.push("tnc", f"TNC connected, {self.heard} heard")
+            elif self.radio_off():
+                # Switched off, at night say: the radio's monitors stay up and say so, instead of alarming.
+                off = f"radio off since {datetime.fromtimestamp(self.radio_off_since):%H:%M}"
+                for what in ("tnc", "heard", "beacon"):
+                    self.push(what, off)
+            if self.is_writer:
+                self.push("igate", f"server {self.is_server}, {self.gated} gated")
+        if self.transmit and self.home and self.serial:
+            # Due by the kept time of the last beacon; 20 seconds after a start to let the TNC settle.
+            if now - self.last_beacon >= interval and now - self.started > 20:
+                self.beacon()
+            every = max(30, int(self.conf["status_interval"] or 360)) * 60
+            if self.conf["status"].strip() and now - self.state.get("last_status", 0) >= every and now - self.started > 40:
+                self.announce()
+
+    # -- the waiting list: expiry, radio tries, then APRS-IS
+    def _end_group(self, group, state, why=None):
+        """Take every waiting part of one message out of the list, with one state: expired or failed. With why,
+        an expiry is logged with the reason and sends no notice (transmit was turned off on purpose)."""
+        ids = sorted((k for k, m in self.outbox.items() if m["group"] == group), key=lambda k: self.outbox[k]["part"])
+        if not ids:
+            return
+        gone = [self.outbox.pop(k) for k in ids]
+        for k in ids:
+            self.last_rf_mono.pop(k, None)
+        try:
+            self._save_outbox()
+        except Exception as e:
+            self.say(f"The outbox file could not be saved after a message ended: {type(e).__name__}")
+        to, text = gone[0]["to"], " ".join(m["text"] for m in gone)
+        for k, m in zip(ids, gone):
+            self.msg_event(dir="out", call=m["to"], id=k, state=state)
+        if state == "expired" and why:
+            self.say(f"Message to {to} expired, not sent, {why}: {text}")
+        elif state == "expired":
+            self.say(f"Message to {to} expired, not sent: {text}")
+            self.notify(self.conf["notify_topic"], f"APRS message to {to} expired, not sent", text, 3)
+        else:
+            rf, inet = max(m["tries"] for m in gone), max(m["is_tries"] for m in gone)
+            self.say(f"Message to {to} was not acknowledged: {rf} radio and {inet} internet tries")
+            self.notify(self.conf["notify_topic"], f"APRS message to {to} not acknowledged",
+                        f"After {rf} radio and {inet} internet tries: {text}", 3)
+
+    def _outbox_pass(self):
+        """One pass over the waiting list, every few seconds. Expiry runs always, transmit on or off; tries
+        only with transmit on, past the first minute after a start, and with a plausible clock."""
+        now, mono = self.clock(), self.mono()
+        if self.serial:
+            self.tnc_down_since = None
+        elif self.tnc_down_since is None:
+            self.tnc_down_since = mono
+        late = {m["group"] for m in self.outbox.values() if now - m["queued"] > EXPIRE or m["queued"] > now}
+        for group in sorted(late):
+            self._end_group(group, "expired")
+        if not self.transmit:
+            self.expire_all("transmit is off")       # nothing waits for transmit to come back on
+            return
+        if not self.outbox or mono - self.started_mono < START_HOLD or not self._clock_ok(now):
+            return
+        tnc_gone = self.serial is None and mono - self.tnc_down_since >= TNC_DOWN
+        for msgid in sorted(self.outbox, key=lambda k: (self.outbox[k]["queued"], self.outbox[k]["part"])):
+            m = self.outbox.get(msgid)
+            if m is None or now < m["next"]:
+                continue
+            if m["path"] == "rf":
+                if m["tries"] >= RF_TRIES or tnc_gone:
+                    m["path"], m["next"] = "is", now      # never back to the radio
+                    self._save_outbox()
+                    why = f"{RF_TRIES} radio tries spent" if m["tries"] >= RF_TRIES else "the TNC has been down a minute"
+                    self.say(f"Message to {m['to']} goes by APRS-IS now: {why}")
+                elif self.serial:
+                    self._try_rf(msgid, m, now, mono)
+                    continue
+                else:
+                    continue
+            if m["is_tries"] >= IS_TRIES:
+                self._end_group(m["group"], "failed")
+                continue
+            if now - m["last_rf"] < RF_TO_IS or mono - self.last_rf_mono.get(msgid, mono - RF_TO_IS) < RF_TO_IS:
+                continue
+            if self.is_writer:
+                self._try_is(msgid, m, now)
+
+    def expire_all(self, why):
+        """Expire every waiting message of the station's own; how many messages there were."""
+        groups = sorted({m["group"] for m in self.outbox.values()})
+        for group in groups:
+            self._end_group(group, "expired", why)
+        return len(groups)
+
+    def _try_rf(self, msgid, m, now, mono):
+        # The try is counted and saved first, then the frame goes, so a crash never repeats a try.
+        if not self.transmit:
+            return
+        m["tries"] += 1
+        m["last_rf"], m["next"] = now, now + RF_WAITS[m["tries"] - 1]
+        self.last_rf_mono[msgid] = mono
+        self._save_outbox()
+        if self.send_frame(message_info(m["to"], m["text"], msgid), why=f"the message to {m['to']}"):
+            self.say(f"Message to {m['to']} sent, try {m['tries']} of {RF_TRIES}")
+            self.msg_event(dir="out", call=m["to"], id=msgid, state="sent", tries=m["tries"], of=RF_TRIES, via="rf")
+        else:
+            m["tries"] -= 1
+            m["next"] = now + 60
+            self._save_outbox()
+
+    def _try_is(self, msgid, m, now):
+        if not self.transmit:              # its own check, beside the pass's: transmit off stops APRS-IS too
+            return
+        m["is_tries"] += 1
+        m["next"] = now + IS_GAP
+        self._save_outbox()
+        if self._is_send(f"{self.call}>{self.conf['tocall']},TCPIP*:{message_info(m['to'], m['text'], msgid)}"):
+            self.say(f"Message to {m['to']} sent by APRS-IS, try {m['is_tries']} of {IS_TRIES}")
+            self.msg_event(dir="out", call=m["to"], id=msgid, state="sent", tries=m["is_tries"], of=IS_TRIES, via="is")
+        else:
+            m["is_tries"] -= 1
+            self._save_outbox()
+
+    def set_switch(self, key, on):
+        """Turn transmit or auto_ack on or off, and save it in aprs.conf, so a restart keeps it. Off takes
+        effect at once, saved or not; on only once it is saved."""
+        word = "Transmitting" if key == "transmit" else "Auto ack"
+        expired = ""
+        if not on:
+            setattr(self, key, False)           # at once, before the save, whether or not the save works
+            if key == "transmit":
+                n = self.expire_all("transmit was turned off")
+                if n:
+                    expired = f" {n} waiting message{'' if n == 1 else 's'} expired."
+        try:
+            set_conf(key, "on" if on else "off", CONF)
+        except Exception:
+            if on:
+                self.say(f"{word} stays off: aprs.conf could not be saved.")
+                return f"{word} stays off: aprs.conf could not be saved."
+            self.say(f"{word} is now off, but aprs.conf could not be saved: a restart would read the old value.")
+            return f"{word} is off, but aprs.conf could not be saved: a restart would read the old value.{expired}"
+        setattr(self, key, on)
+        if key == "auto_ack":
+            self.auto_ack_word = "on" if on else "off"
+        self.say(f"{word} is now {'on' if on else 'off'}.{expired}")
+        return f"{word} is {'on' if on else 'off'}.{expired}"
+
+    def state_words(self):
+        """The read-only state for programs such as aprs-mail: changes nothing, sends nothing."""
+        now, mono = self.clock(), self.mono()
+        return {"capability": 1, "version": VERSION, "tnc": bool(self.serial), "transmit": self.transmit,
+                "auto_ack": self.auto_ack,
+                "igate": "connected" if self.is_writer else ("waiting" if self.igate else "off"),
+                "clock_ok": now > self.clock_floor, "starting": mono - self.started_mono < START_HOLD,
+                "waiting": len(self.outbox),
+                "sent_last_hour": max(sum(1 for t in self.cap_times if now - t < HOUR),
+                                      sum(1 for t in self.cap_mono if mono - t < HOUR)),
+                "cap": MSG_CAP}
 
     async def _start_servers(self):
         for spec in self.conf["kiss_listen"].split():
@@ -1553,12 +2061,15 @@ class Daemon:
                      f"{len(self.clients)} KISS programs, {len(self.outbox)} messages waiting. "
                      + (f"iGate on, server {self.is_server}, {self.gated} gated." if self.is_writer else
                         "iGate on, not connected to APRS-IS." if self.igate else "iGate off.")
-                     + " " + self._digi_state())
+                     + " " + self._digi_state()
+                     + f" Auto ack {'on' if self.auto_ack else 'off'}.")
+        elif cmd == "state":
+            reply = json.dumps(self.state_words())
         elif cmd == "beacon":
             self.beacon("by hand")
             reply = "Done."
         elif cmd == "announce":
-            reply = "Status sent." if self.announce("by hand") else "No status sent: set status in aprs.conf, and transmit or the iGate must be on."
+            reply = "Status sent." if self.announce("by hand") else "No status sent: set status in aprs.conf, and transmit must be on."
         elif cmd == "digi":
             if rest in DIGI_WORDS:
                 self.digi = rest
@@ -1576,15 +2087,18 @@ class Daemon:
                 self.say("iGate off.")
             reply = f"iGate {'on' if self.igate else 'off'}."
         elif cmd == "transmit":
-            self.transmit = rest == "on"
-            self.say(f"Transmitting is now {'on' if self.transmit else 'off'}.")
-            reply = f"Transmitting is {'on' if self.transmit else 'off'}."
+            reply = self.set_switch("transmit", rest == "on")
+        elif cmd == "auto_ack":
+            reply = self.set_switch("auto_ack", rest == "on")
         elif cmd == "send":
             to, _, text = rest.partition(" ")
             if to and text:
                 ids = self.send_message(to, text)
-                reply = (f"Queued as {ids[0]}." if len(ids) == 1 else
-                         f"Queued in {len(ids)} parts, as {', '.join(ids)}.") if ids else "Nothing to send."
+                if isinstance(ids, str):
+                    reply = ids
+                else:
+                    reply = (f"Queued as {ids[0]}." if len(ids) == 1 else
+                             f"Queued in {len(ids)} parts, as {', '.join(ids)}.")
             else:
                 reply = "Usage: send CALL TEXT"
         writer.write((reply + "\n").encode())
@@ -1602,23 +2116,62 @@ USAGE = """d750-aprs: APRS through the TM-D750's TNC in KISS mode.
   d750-aprs beacon             send the home beacon now
   d750-aprs announce           send the status message (status in aprs.conf) now; it also goes every 6 hours
   d750-aprs transmit on|off    allow or stop every transmission: beacons, messages, acks, KISS programs
-  d750-aprs igate on|off       pass what the radio hears to APRS-IS (receive-only; needs aprsis_pass)
+  d750-aprs auto_ack on|off    acknowledge messages to this exact call, or not
+  d750-aprs igate on|off       gate what the radio hears to APRS-IS, and send this station's own
+                               messages and acks there when needed (needs aprsis_pass)
   d750-aprs digi off|fillin|wide   repeat APRS packets: fillin for WIDE1-1 and our call, wide also WIDEn-N
-  d750-aprs send CALL TEXT     send an APRS message, retried until acknowledged
+  d750-aprs send CALL TEXT     send an APRS message, retried until acknowledged; refused with transmit off
+  d750-aprs state              the daemon's state as one JSON line, for programs; changes nothing
 Settings: ~/.config/d750ctrl/aprs.conf. Logs: ~/.local/share/d750ctrl/log/aprs-DATE.txt."""
+
+
+CONTROL_TIMEOUT = 15      # seconds the command line waits for the daemon's answer; it never hangs
 
 
 def control(line):
     import socket
     s = socket.socket(socket.AF_UNIX)
+    s.settimeout(CONTROL_TIMEOUT)
     try:
-        s.connect(SOCK)
-    except OSError:
-        print("The d750-aprs daemon is not running. Start it: systemctl --user start d750-aprs")
+        try:
+            s.connect(SOCK)
+        except OSError:
+            print("The d750-aprs daemon is not running. Start it: systemctl --user start d750-aprs")
+            return 1
+        try:
+            s.sendall((line + "\n").encode())
+            answer = s.makefile().readline().strip()
+        except OSError:
+            answer = ""
+        if not answer:
+            print(f"No answer from the d750-aprs daemon in {CONTROL_TIMEOUT} seconds. It may have acted: "
+                  "check d750-aprs status before trying again.")
+            return 1
+        print(answer)
+        return 0
+    finally:
+        s.close()
+
+
+def switch(key, value):
+    """transmit or auto_ack from the command line. Off tells the running daemon first, then saves, so a
+    settings file that cannot be written never stops the daemon from stopping. On saves first, and stays
+    off when the save fails."""
+    word = "Transmit" if key == "transmit" else "Auto ack"
+    if value == "off":
+        told = control(f"{key} off")
+        try:
+            set_conf(key, "off", CONF)
+        except Exception:
+            print(f"{word} off was not saved: aprs.conf could not be written. A restart would read the old value.")
+            return 1
+        return told
+    try:
+        set_conf(key, "on", CONF)
+    except Exception:
+        print(f"{word} stays off: aprs.conf could not be written.")
         return 1
-    s.sendall((line + "\n").encode())
-    print(s.makefile().readline().strip())
-    return 0
+    return control(f"{key} on")
 
 
 def today_log():
@@ -1628,7 +2181,11 @@ def today_log():
 def main(argv):
     cmd = argv[0] if argv else "help"
     if cmd == "daemon":
-        asyncio.run(Daemon(load_conf()).run())
+        d = Daemon(load_conf())
+        if not d.take_lock():          # before any port or socket is opened
+            d.say(LOCKED_WORDS)
+            return 1
+        asyncio.run(d.run())
     elif cmd == "listen":
         path = today_log()
         print(f"Following {path}. Ctrl+C stops.", flush=True)
@@ -1658,16 +2215,15 @@ def main(argv):
         print(f"{len(lines[-n:])} of {len(lines)} lines today{' with ' + repr(text) if text else ''}.")
         for x in lines[-n:]:
             print(x)
-    elif cmd == "transmit" and len(argv) == 2 and argv[1] in ("on", "off"):
-        set_conf("transmit", argv[1])
-        return control(f"transmit {argv[1]}")
+    elif cmd in ("transmit", "auto_ack") and len(argv) == 2 and argv[1] in ("on", "off"):
+        return switch(cmd, argv[1])
     elif cmd == "digi" and len(argv) == 2 and argv[1] in DIGI_WORDS:
         set_conf("digi", argv[1])
         return control(f"digi {argv[1]}")
     elif cmd == "igate" and len(argv) == 2 and argv[1] in ("on", "off"):
         set_conf("igate", "rx" if argv[1] == "on" else "off")
         return control(f"igate {argv[1]}")
-    elif cmd in ("status", "beacon", "announce"):
+    elif cmd in ("status", "state", "beacon", "announce"):
         return control(cmd)
     elif cmd == "send" and len(argv) >= 3:
         return control("send " + argv[1] + " " + " ".join(argv[2:]))

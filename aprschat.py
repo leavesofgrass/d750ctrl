@@ -36,7 +36,8 @@ HELP = [
     "F4 goes to the next conversation with unread messages.",
     "Page Up and Page Down scroll. Up and Down recall lines you typed. Ctrl-U clears the typing line.",
     "F1 shows this help. F10 quits. Slash commands: /to CALL, /list, /next, /status, /help, /quit.",
-    "Messages longer than 67 characters go in parts. d750-aprs retries each up to 5 times until acknowledged.",
+    "Messages longer than 67 characters go in parts. d750-aprs tries each up to 5 times on the air, then by",
+    "APRS-IS when the iGate is connected, until acknowledged or 30 minutes have passed.",
 ]
 
 
@@ -70,11 +71,14 @@ def my_call():
 class History:
     """The message history from d750-aprs, as conversations by call sign, read as it grows."""
 
+    UPDATE_WINDOW = 7200         # an update lands on a row only within 2 hours after it: numbers wrap at 999
+
     def __init__(self, path=MESSAGES):
         self.path = path
         self.pos = 0
         self.conv = {}           # call -> list of entries, oldest first
         self.by_id = {}          # (call, message number) -> the outgoing entry
+        self.events = []         # every entry, in and out, in the order of the file
 
     def poll(self):
         """Read what is new: a list of (kind, call, entry), kind in, out or update."""
@@ -86,7 +90,7 @@ class History:
         with f:
             f.seek(0, 2)
             if f.tell() < self.pos:           # the file was replaced: start again
-                self.pos, self.conv, self.by_id = 0, {}, {}
+                self.pos, self.conv, self.by_id, self.events = 0, {}, {}, []
             f.seek(self.pos)
             for raw in f:
                 if not raw.endswith(b"\n"):
@@ -105,20 +109,28 @@ class History:
         if not call:
             return None
         if e["dir"] == "in":
-            entry = {"t": e["t"], "dir": "in", "text": e.get("text", ""), "via": e.get("via", "rf")}
+            entry = {"t": e["t"], "dir": "in", "call": call, "id": e.get("id"), "to": str(e.get("to", "")).upper(),
+                     "text": e.get("text", ""), "via": e.get("via", "rf"), "noack": bool(e.get("noack"))}
             self.conv.setdefault(call, []).append(entry)
+            self.events.append(entry)
             return ("in", call, entry)
         key = (call, str(e.get("id")))
         if e.get("state") == "queued":
-            entry = {"t": e["t"], "dir": "out", "text": e.get("text", ""), "state": "queued", "tries": 0}
+            entry = {"t": e["t"], "dir": "out", "call": call, "id": str(e.get("id")), "to": call,
+                     "text": e.get("text", ""), "state": "queued", "tries": 0, "of": None, "via": None,
+                     "updated": e["t"]}
             self.conv.setdefault(call, []).append(entry)
             self.by_id[key] = entry
+            self.events.append(entry)
             return ("out", call, entry)
         entry = self.by_id.get(key)
-        if not entry:
+        if not entry or not (entry["t"] <= e["t"] <= entry["t"] + self.UPDATE_WINDOW):
             return None
         entry["state"] = e.get("state", entry["state"])
         entry["tries"] = e.get("tries", entry["tries"])
+        entry["of"] = e.get("of", entry["of"])
+        entry["via"] = e.get("via", entry["via"])
+        entry["updated"] = e["t"]
         return ("update", call, entry)
 
     def last_time(self, call):
@@ -133,25 +145,34 @@ def when(t):
 
 STATE_WORDS = {
     "queued": "Waiting to go out.",
-    "sent": "Sent, try {tries} of 5, waiting for the acknowledgement.",
+    "sent": "Sent, try {tries} of {of}, waiting for the acknowledgement.",
     "acked": "Acknowledged.",
     "rejected": "Refused.",
-    "failed": "Not acknowledged after 5 tries.",
+    "failed": "Not acknowledged.",
+    "expired": "Expired, not sent.",
 }
+
+
+def of(entry):
+    """How many tries this kind of try has: from the event; 5 for an event from before it said."""
+    return entry.get("of") or TRIES
 
 
 def entry_line(entry, call, mine):
     """One conversation line: time, who, the text; for ours, what became of it."""
     if entry["dir"] == "in":
         return f"{when(entry['t'])} {call}: {entry['text']}" + (" (through the internet)" if entry.get("via") == "is" else "")
-    state = STATE_WORDS.get(entry["state"], entry["state"]).format(tries=entry.get("tries", 0))
+    state = STATE_WORDS.get(entry["state"], entry["state"]).format(tries=entry.get("tries", 0), of=of(entry))
+    if entry["state"] == "sent" and entry.get("via") == "is":
+        state = "Sent by internet" + state[4:]
     return f"{when(entry['t'])} {mine}: {entry['text']}. {state}"
 
 
 def update_line(entry, call):
     """A line for line mode when one of ours changes state."""
-    words = {"sent": f"Sent to {call}, try {entry.get('tries', 0)} of 5", "acked": f"{call} acknowledged",
-             "rejected": f"{call} refused", "failed": f"{call} did not acknowledge after 5 tries"}
+    how = " by internet" if entry.get("via") == "is" else ""
+    words = {"sent": f"Sent{how} to {call}, try {entry.get('tries', 0)} of {of(entry)}", "acked": f"{call} acknowledged",
+             "rejected": f"{call} refused", "failed": f"{call} did not acknowledge", "expired": f"Expired, not sent to {call}"}
     return f"{when(time.time())} {words.get(entry['state'], entry['state'])}: {entry['text']}"
 
 
@@ -172,11 +193,7 @@ def save_state(state):
         pass
 
 
-def valid_call(text):
-    call = text.strip().upper()
-    base, _, ssid = call.partition("-")
-    ok = 3 <= len(base) <= 6 and base.isalnum() and any(c.isdigit() for c in base) and (not ssid or (ssid.isdigit() and int(ssid) <= 15))
-    return call if ok else None
+valid_call = aprs.valid_call      # one rule for the engine, the chat and the mailbox
 
 
 def send(call, text):
@@ -235,7 +252,7 @@ def line_mode(call):
                 if word == "to":
                     c = valid_call(arg)
                     if not c:
-                        out("Give a call sign: /to N0CALL-7")
+                        out("Give a call sign: /to W7XYZ-7")
                         continue
                     call = c
                     state["current"] = call
@@ -422,7 +439,7 @@ class Screen:
                 self.open(call)
                 self.note(f"Talking with {call}.")
             else:
-                self.note("Give a call sign: /to N0CALL-7")
+                self.note("Give a call sign: /to W7XYZ-7")
         elif word == "list":
             self.mode, self.sel = "list", 0
         elif word == "next":

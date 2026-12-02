@@ -55,14 +55,18 @@ The tests never touch a radio. They run against `tests/d750-sim.py`, a pretend r
 ## APRS
 
 - `d750-aprs`: the wrapper script that starts `d750-aprs.py`.
-- `d750-aprs.py`: the APRS program: beacon, receive-only iGate, digipeater, messages, notices. See
-  [APRS](aprs.md).
+- `d750-aprs.py`: the APRS program: beacon, iGate, digipeater, messages, notices. The iGate gates what
+  the radio hears, and sends this station's own messages and acknowledgements to APRS-IS when needed.
+  See [APRS](aprs.md).
 - `config/d750-aprs.service.in`: the template for its user service. `install.sh` writes it and never
   starts it.
 - `config/aprs.conf.example`: its settings, with every key. See [Settings](settings.md).
 - `aprschat`: the wrapper script that starts `aprschat.py`.
 - `aprschat.py`: APRS messages from the terminal, with a screen and a line mode. See
   [aprschat](aprschat.md).
+- `aprs-mail`: the wrapper script that starts `aprs-mail.py`.
+- `aprs-mail.py`: the APRS mailbox, one line at a time like a BBS, over SSH. It shares aprschat's
+  history reader. See [aprs-mail](aprs-mail.md).
 
 ## Pictures and text through the sound card
 
@@ -126,6 +130,7 @@ All of these are explained on [Testing](testing.md).
 - `tests/showframe.py`: prints one frame of a view as plain lines, from the pretend daemon.
 - `tests/d750-aprs-test.py`: the APRS program's checks. Nothing in it opens a port or transmits.
 - `tests/aprschat-test.py`: the chat's checks, in line mode and on its screen.
+- `tests/aprs-mail-test.py`: the mailbox's checks, with a stand-in engine and saved logs.
 - `station/station-test.py`: the station tool, with fake services.
 - `station/notify-test.py`: notify, with a fake curl.
 - `tests/modes-test.sh`: an SSTV and RTTY round trip over a virtual sound device. It needs a sound

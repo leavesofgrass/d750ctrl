@@ -1,0 +1,787 @@
+"""aprs-mail: the APRS mailbox, one line at a time, like a BBS.
+
+For a screen reader or a Braille display, over SSH or at the console. It reads d750-aprs's message log
+and packet log, and asks the engine on its control socket for status and state. Its one write to the
+engine is the existing send command, and only after a preview and a typed yes at a terminal. It never
+opens a radio port and never prints the settings file, which holds the APRS-IS passcode.
+
+Sending stays locked until the engine answers the state command with a capability this mailbox knows.
+Written Tuesday, December 1, 2026.
+"""
+
+import importlib.util
+import json
+import os
+import re
+import socket
+import sys
+import textwrap
+import time
+from datetime import datetime, timedelta
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+chat = _load("aprschat", os.path.join(HERE, "aprschat.py"))
+aprs = chat.aprs                      # the d750-aprs.py that aprschat loaded: one copy, one valid_call
+lines = _load("d750ui_lines", os.path.join(HERE, "d750ui", "lines.py"))
+
+PAGE = 10                             # items a page
+TIMEOUT = 5                           # seconds to wait for the engine's answer
+KNOWN_CAPABILITIES = (1,)             # the engine's state capabilities this mailbox can send with
+WIDTH = lines.CELLS
+WINDOWS = {"15m": 900, "1h": 3600, "1d": 86400}
+RX_LINE = re.compile(r"(\d\d):(\d\d):(\d\d) RX ([A-Z0-9-]{3,9})>([^:\s]+):(.*)")
+
+HELP = [
+    "Commands:",
+    "new or n: unread messages, oldest first.",
+    "list or l: every message, newest first.",
+    "list 50, or list CALL: fewer, or one call.",
+    "read N or r N, or N alone: one message.",
+    "sent or s: messages out and their state.",
+    "heard or h: stations heard, last hour.",
+    "heard 15m or heard 1d: another window.",
+    "status or st: the engine and its paths.",
+    "send CALL TEXT: a message, with preview.",
+    "reply N TEXT: answer message N.",
+    "unread N: make message N unread again.",
+    "more or m: the next 10 of a list.",
+    "quit, q or bye: leave.",
+]
+USAGE = [
+    "Usage: aprs-mail, then type help.",
+    "One-shot: aprs-mail new, list N, read N,",
+    "sent, heard 15m, 1h or 1d, or status.",
+    "Option first: --mark marks shown as read.",
+    "Send: aprs-mail --yes send CALL TEXT.",
+]
+
+
+def paths():
+    """Every path the mailbox uses, from the APRSMAIL variables or d750-aprs's own."""
+    return {
+        "sock": os.environ.get("APRSMAIL_SOCK") or aprs.SOCK,
+        "logdir": os.environ.get("APRSMAIL_LOGDIR") or aprs.LOGDIR,
+        "state": os.environ.get("APRSMAIL_STATE") or os.path.expanduser("~/.local/state/d750ctrl/aprs-mail.json"),
+        "conf": os.environ.get("APRSMAIL_CONF") or aprs.CONF,
+    }
+
+
+def test_guard(p):
+    """With APRSMAIL_TEST set to a folder, every path must be under it; the words of a refusal, or None."""
+    root = os.environ.get("APRSMAIL_TEST")
+    if not root:
+        return None
+    root = os.path.realpath(root)
+    for name, path in p.items():
+        real = os.path.realpath(path)
+        if os.path.commonpath([root, real]) != root:
+            return f"Refused: the {name} path is outside the test folder."
+    return None
+
+
+# ---------------------------------------------------------------- the engine's socket
+
+class NoConnect(Exception):
+    """The socket could not be reached: the engine is not running. Nothing was sent."""
+
+
+class NoAnswer(Exception):
+    """Connected, but no whole answer came: the engine may have acted."""
+
+
+def ask(sock_path, line, timeout=TIMEOUT):
+    """One line to the engine's control socket and its one line back."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        try:
+            s.connect(sock_path)
+        except OSError:
+            raise NoConnect() from None
+        data = b""
+        try:
+            s.sendall((line + "\n").encode())
+            while not data.endswith(b"\n") and len(data) < 65536:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError:
+            raise NoAnswer() from None
+        if not data.endswith(b"\n"):
+            raise NoAnswer()
+        return data.decode("utf-8", "replace").strip()
+    finally:
+        s.close()
+
+
+# ---------------------------------------------------------------- input, with a flush for the confirm
+
+class Input:
+    """Lines from standard input. At a terminal they are read straight from the descriptor, one line a read,
+    so flush() can drop everything typed or pasted ahead."""
+
+    def __init__(self, stream=None):
+        self.stream = stream or sys.stdin
+        try:
+            self.fd = self.stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            self.fd = None
+        self.buf = b""
+
+    def isatty(self):
+        return self.fd is not None and os.isatty(self.fd)
+
+    def readline(self):
+        """One line without its ending, or None at the end of input."""
+        if not self.isatty():
+            line = self.stream.readline()
+            return None if line == "" else line.rstrip("\r\n")
+        while b"\n" not in self.buf:
+            chunk = os.read(self.fd, 4096)
+            if not chunk:
+                if self.buf:
+                    line, self.buf = self.buf, b""
+                    return line.decode("utf-8", "replace").rstrip("\r")
+                return None
+            self.buf += chunk
+        line, _, self.buf = self.buf.partition(b"\n")
+        return line.decode("utf-8", "replace").rstrip("\r")
+
+    def flush(self):
+        self.buf = b""
+        if self.isatty():
+            import termios
+            termios.tcflush(self.fd, termios.TCIFLUSH)
+
+
+# ---------------------------------------------------------------- read marks
+
+class ReadMarks:
+    """The keys of messages read (time, call, number), in a file under a lock, written whole and renamed.
+    Each change reads the file again under the lock, so two sessions merge."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def _read(self):
+        try:
+            data = json.load(open(self.path, encoding="utf-8"))
+            return {str(k) for k in data.get("read", [])}
+        except (OSError, ValueError, AttributeError, TypeError):
+            return set()
+
+    def _write(self, marks):
+        tmp = self.path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "read": sorted(marks)}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
+
+    def _locked(self, change=None):
+        import fcntl
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        fd = os.open(self.path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            marks = self._read()
+            if change is not None:
+                new = change(set(marks))
+                if new != marks:
+                    self._write(new)
+                marks = new
+            return marks
+        finally:
+            os.close(fd)
+
+    def load(self):
+        return self._locked()
+
+    def add(self, keys):
+        keys = set(keys)
+        if keys:
+            self._locked(lambda s: s | keys)
+
+    def discard(self, key):
+        self._locked(lambda s: s - {key})
+
+
+def key(entry):
+    return f"{entry.get('t')}|{entry.get('call')}|{entry.get('id')}"
+
+
+# ---------------------------------------------------------------- the mailbox
+
+class Mailbox:
+    def __init__(self, p, inp=None, out=None, clock=time.time, timeout=TIMEOUT, page=PAGE):
+        self.p, self.clock, self.timeout, self.page = p, clock, timeout, page
+        self.inp = inp or Input()
+        self.out = out or sys.stdout
+        conf = aprs.load_conf(p["conf"])
+        self.call = aprs.valid_call(conf.get("call", "")) or lines.clean(conf.get("call", ""), 9).upper() or "N0CALL"
+        self.base = self.call.split("-")[0]
+        try:
+            self.home = (float(conf["lat"]), float(conf["lon"]))
+        except (KeyError, ValueError):
+            self.home = None
+        self.units = conf.get("units", "mi")
+        self.hist = chat.History(os.path.join(p["logdir"], "messages.jsonl"))
+        self.marks = ReadMarks(p["state"])
+        self.numbers = {}             # item number -> entry, kept until a list shows something
+        self.pending = None           # the rest of a paged list, for more
+
+    # -- output
+    def write(self, line):
+        self.out.write(line + "\n")
+
+    def flush(self):
+        self.out.flush()
+
+    def say(self, line):
+        self.write(line)
+        self.flush()
+
+    def wrap(self, text):
+        for part in textwrap.wrap(text, WIDTH, break_on_hyphens=False) or [""]:
+            self.write(part)
+
+    def out_isatty(self):
+        try:
+            return self.out.isatty()
+        except (AttributeError, ValueError):
+            return False
+
+    def when(self, t):
+        try:
+            lt = time.localtime(float(t))
+        except (TypeError, ValueError, OverflowError, OSError):
+            return "an unknown time"
+        return time.strftime("%H:%M" if lt[:3] == time.localtime(self.clock())[:3] else "%b %d %H:%M", lt)
+
+    @staticmethod
+    def text_lines(text):
+        """Text from the air as lines of at most 40 cells: @ as at, & as and, then the line rules' clean, then
+        wrapped here. With it, whether anything was changed."""
+        text = str(text or "")
+        said = text.replace("@", " at ").replace("&", " and ")
+        clean = lines.clean(said, limit=1000000)
+        changed = clean != " ".join(text.split())
+        return textwrap.wrap(clean, WIDTH, break_on_hyphens=False) or ["No text."], changed
+
+    @staticmethod
+    def name(call):
+        return lines.clean(str(call or ""), 12) or "unknown"
+
+    # -- the messages
+    def poll(self):
+        """Every message event, oldest first by its time (the file's order where times are equal)."""
+        self.hist.poll()
+        return sorted(self.hist.events, key=lambda e: e["t"] if isinstance(e.get("t"), (int, float)) else 0)
+
+    def inbound(self):
+        return [e for e in self.poll() if e["dir"] == "in"]
+
+    def unread(self):
+        read = self.marks.load()
+        return [e for e in self.inbound() if key(e) not in read]
+
+    @staticmethod
+    def state_words(e):
+        s = e.get("state")
+        try:
+            tries, of = int(e.get("tries") or 0), int(e.get("of") or chat.TRIES)
+        except (TypeError, ValueError):
+            tries, of = 0, chat.TRIES
+        if s == "sent":
+            return f"Sent by internet, try {tries} of {of}." if e.get("via") == "is" else f"Sent try {tries} of {of}."
+        words = {"queued": "Waiting.", "acked": "Acknowledged.", "rejected": "Refused.", "failed": "Not acknowledged.",
+                 "expired": "Expired."}
+        if s in words:
+            return words[s]
+        w = lines.clean(str(s), 20) or "Unknown"
+        return w[0].upper() + w[1:] + "."
+
+    # -- lists, ten a page
+    def show(self, rows, order, render, empty, mark=False, numbered=True):
+        if not rows:
+            self.say(empty)
+            return
+        if numbered:
+            self.numbers = {}
+        self.pending = {"rows": rows, "pos": 0, "order": order, "render": render, "mark": mark, "numbered": numbered}
+        self.more()
+
+    def more(self):
+        pg = self.pending
+        if not pg:
+            self.say("Nothing more.")
+            return
+        rows, start = pg["rows"], pg["pos"]
+        chunk = rows[start:start + self.page] if self.page else rows[start:]
+        changed = False
+        for n, e in enumerate(chunk, start + 1):
+            if pg["numbered"]:
+                self.numbers[n] = e
+            changed = pg["render"](n, e) or changed
+        pg["pos"] += len(chunk)
+        if changed:
+            self.write("Some characters were changed.")
+        if pg["pos"] < len(rows):
+            self.write(f"{pg['pos']} of {len(rows)}. Type more.")
+        else:
+            self.write(f"End. {len(rows)} shown, {pg['order']}.")
+            self.pending = None
+        self.flush()
+        if pg["mark"]:                # only after the page's lines were written and flushed
+            self.marks.add(key(e) for e in chunk if e["dir"] == "in")
+
+    def render_item(self, n, e, label=None):
+        if e["dir"] == "in":
+            self.write(f"{n}. {label}. {self.name(e['call'])}, {self.when(e['t'])}." if label else
+                       f"{n}. From {self.name(e['call'])}, {self.when(e['t'])}.")
+        else:
+            self.write(f"{n}. To {self.name(e['call'])}, {self.when(e['t'])}. {self.state_words(e)}")
+        text, changed = self.text_lines(e.get("text"))
+        for line in text:
+            self.write(line)
+        return changed
+
+    def cmd_new(self, mark=True):
+        rows = self.unread()
+        self.show(rows, "oldest first", lambda n, e: self.render_item(n, e, "New"), "No new messages.", mark=mark)
+
+    def cmd_list(self, arg=None):
+        rows = list(reversed(self.poll()))
+        if arg:
+            if arg.isdigit():
+                rows = rows[:int(arg)]
+            else:
+                call = aprs.valid_call(arg)
+                if not call:
+                    self.say(f"Unknown: {self.name(arg)}. Type help.")
+                    return 2
+                rows = [e for e in rows if e["call"] == call]
+        read = self.marks.load()
+
+        def render(n, e):
+            if e["dir"] == "in":
+                return self.render_item(n, e, "Read" if key(e) in read else "New")
+            return self.render_item(n, e)
+
+        self.show(rows, "newest first", render, "No messages.")
+        return 0
+
+    def cmd_sent(self):
+        rows = [e for e in reversed(self.poll()) if e["dir"] == "out"]
+
+        def render(n, e):
+            self.write(f"{n}. {self.state_words(e)} {self.name(e['call'])}, {self.when(e['t'])}.")
+            text, changed = self.text_lines(e.get("text"))
+            for line in text:
+                self.write(line)
+            return changed
+
+        self.show(rows, "newest first", render, "No messages sent.")
+
+    def cmd_read(self, n, mark=True):
+        e = self.numbers.get(n)
+        if not e:
+            self.say(f"No message {n}. Type list.")
+            return 1
+        if e["dir"] == "in":
+            self.write(f"{n}. From {self.name(e['call'])}, {self.when(e['t'])}.")
+            how = "internet" if e.get("via") == "is" else "radio"
+            num = lines.clean(str(e.get("id") or ""), 5)
+            self.write(f"By {how}, number {num}." if num else f"By {how}, no number.")
+        else:
+            self.write(f"{n}. To {self.name(e['call'])}, {self.when(e['t'])}.")
+            self.write(self.state_words(e))
+        text, changed = self.text_lines(e.get("text"))
+        for line in text:
+            self.write(line)
+        if changed:
+            self.write("Some characters were changed.")
+        if e["dir"] == "in" and (e.get("noack") or (e.get("to") and e["to"] != self.call)):
+            to = self.name(e.get("to")) if e.get("to") else ""
+            self.write(f"To {to}. Not answered by this station." if to else "Not answered by this station.")
+        self.flush()
+        if mark and e["dir"] == "in":
+            self.marks.add([key(e)])
+        return 0
+
+    def cmd_unread(self, n):
+        e = self.numbers.get(n)
+        if not e:
+            self.say(f"No message {n}. Type list.")
+            return 1
+        if e["dir"] != "in":
+            self.say(f"Not changed: {n} is a message out.")
+            return 1
+        self.marks.discard(key(e))
+        self.say(f"Unread again: message {n}.")
+        return 0
+
+    # -- the packet log
+    def stations(self, window):
+        now = self.clock()
+        today = datetime.fromtimestamp(now).date()
+        found = {}
+        for day in (today - timedelta(days=1), today):
+            path = os.path.join(self.p["logdir"], f"aprs-{day:%Y-%m-%d}.raw")
+            try:
+                f = open(path, "rb")
+            except OSError:
+                continue
+            with f:
+                for raw in f:
+                    m = RX_LINE.fullmatch(raw.decode("utf-8", "replace").rstrip("\n"))
+                    if not m:
+                        continue
+                    hh, mm, ss, call = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+                    if hh > 23 or mm > 59 or ss > 59 or aprs.valid_call(call) != call or call == self.call:
+                        continue
+                    t = datetime(day.year, day.month, day.day, hh, mm, ss).timestamp()
+                    if t > now or now - t > window:
+                        continue
+                    st = found.setdefault(call, {"t": 0.0, "pos": None, "pos_t": 0.0})
+                    st["t"] = max(st["t"], t)
+                    try:
+                        p = aprs.parse(call, m.group(5).split(",")[0], m.group(6))
+                    except Exception:
+                        continue
+                    if "lat" in p and not p.get("third_party") and t >= st["pos_t"]:
+                        st["pos"], st["pos_t"] = (p["lat"], p["lon"]), t
+        return found
+
+    def cmd_heard(self, word="1h"):
+        if word not in WINDOWS:
+            self.say(f"Unknown: {self.name(word)}. Type help.")
+            return 2
+        found = self.stations(WINDOWS[word])
+        rows = []
+        for call, st in found.items():
+            if self.home and st["pos"]:
+                km, brg = aprs.distance_bearing(self.home[0], self.home[1], st["pos"][0], st["pos"][1])
+                rows.append(((0, km, -st["t"]), call, st, km, brg))
+            else:
+                rows.append(((1, 0, -st["t"]), call, st, None, None))
+        rows.sort(key=lambda r: r[0])
+
+        def render(n, r):
+            _, call, st, km, brg = r
+            if km is not None:
+                dist = f"{km:.1f} km" if self.units == "km" else f"{km / 1.609344:.1f} miles"
+                self.write(f"{call}. {dist} {aprs.dir_word(brg)}, {self.when(st['t'])}.")
+            elif self.home:
+                self.write(f"{call}. No position, {self.when(st['t'])}.")
+            else:
+                self.write(f"{call}. Heard {self.when(st['t'])}.")
+            return False
+
+        self.show(rows, "nearest first", render, "Nobody heard.", numbered=False)
+        return 0
+
+    # -- the engine
+    def cmd_status(self):
+        zone = lines.clean(time.strftime("%Z", time.localtime(self.clock())), 12) or "local time"
+        try:
+            s = ask(self.p["sock"], "status", self.timeout)
+        except NoConnect:
+            self.write("Engine not running.")
+            self.write(f"Times are in {zone}.")
+            self.flush()
+            return 1
+        except NoAnswer:
+            self.write("Engine: no answer.")
+            self.write(f"Times are in {zone}.")
+            self.flush()
+            return 1
+        self.write("Engine running.")
+        self.write("Transmit on." if "transmitting on" in s else "Transmit off.")
+        self.write("Radio path: TNC not connected." if "TNC not connected" in s else
+                   "Radio path: TNC connected." if "TNC connected" in s else "Radio path: unknown.")
+        self.write("Internet path: connected." if "iGate on, server" in s else
+                   "Internet path: not connected." if "iGate on, not connected" in s else
+                   "Internet path: off." if "iGate off" in s else "Internet path: unknown.")
+        m = re.search(r"(\d+) messages? waiting", s)
+        self.write(f"Outgoing waiting: {m.group(1)}." if m else "Outgoing waiting: unknown.")
+        self.write(f"Times are in {zone}.")
+        self.flush()
+        return 0
+
+    def sending_state(self):
+        """None when sending may go on; else the line that says why not. Every failure keeps sending locked."""
+        try:
+            raw = ask(self.p["sock"], "state", self.timeout)
+        except NoConnect:
+            return "Not sent: the engine is not running."
+        except Exception:
+            return "Sending waits for the engine update. Reading works."
+        try:
+            st = json.loads(raw)
+            ok = isinstance(st, dict) and type(st.get("capability")) is int and st["capability"] in KNOWN_CAPABILITIES
+        except Exception:
+            ok = False
+        if not ok:
+            return "Sending waits for the engine update. Reading works."
+        if st.get("transmit") is not True:
+            return "Not sent: transmit is off."
+        return None
+
+    def check_call(self, word):
+        call = aprs.valid_call(word or "")
+        if not call or call in (self.call, self.base):
+            return None
+        return call
+
+    def preview(self, call, text):
+        """The preview lines and the one text to send, or a refusal line and None."""
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+            return "Not sent. The text has a control character.", None
+        if not text.isascii():
+            return "Not sent. The text has a character outside plain ASCII.", None
+        joined = " ".join(aprs.message_parts(text))
+        parts = aprs.message_parts(joined)        # what the engine will make of it, exactly
+        if not parts:
+            return "Not sent. There is no text.", None
+        shown = [f"To: {call}.", f"Parts: {len(parts)}."]
+        for n, part in enumerate(parts, 1):
+            shown.append(f"Part {n}:")
+            shown += textwrap.wrap(part, WIDTH, break_on_hyphens=False)
+        for line in shown:
+            found = lines.problems(line)
+            if lines.NOT_ALLOWED in found:
+                return "Not sent. The text has a character a line cannot show.", None
+            if found:
+                return f"Not sent. The text has {found[0]}.", None
+        return shown, joined
+
+    def send(self, call_word, text, yes=False, one_shot=False):
+        """The send: refusals first, then the preview, then a fresh yes, then one send line. An exit code:
+        0 queued, 1 refused or not sent, 2 a one-shot preview without --yes."""
+        if one_shot and not yes:
+            call = self.check_call(call_word)
+            if not call:
+                self.say("Not sent. Not a call sign this mailbox sends to.")
+                return 1
+            shown, joined = self.preview(call, text)
+            if joined is None:
+                self.say(shown)
+                return 1
+            for line in shown:
+                self.write(line)
+            self.say("Not sent: put --yes first to send.")
+            return 2
+        if not (self.inp.isatty() and self.out_isatty()):
+            self.say("Not sent: sending needs a terminal.")
+            return 1
+        why = self.sending_state()
+        if why:
+            self.say(why)
+            return 1
+        call = self.check_call(call_word)
+        if not call:
+            self.say("Not sent. Not a call sign this mailbox sends to.")
+            return 1
+        shown, joined = self.preview(call, text)
+        if joined is None:
+            self.say(shown)
+            return 1
+        for line in shown:
+            self.write(line)
+        self.flush()
+        if not yes:
+            self.inp.flush()               # whatever was typed or pasted before the preview is dropped
+            self.say("Type yes to send. Anything else cancels.")
+            if self.inp.readline() != "yes":
+                self.say("Cancelled. Nothing sent.")
+                return 1
+        try:
+            reply = ask(self.p["sock"], f"send {call} {joined}", self.timeout)
+        except NoConnect:
+            self.say("Not sent: the engine is not running.")
+            return 1
+        except NoAnswer:
+            self.say("No answer from the engine. It may be queued. Type sent before sending again.")
+            return 1
+        self.wrap(lines.clean(reply, 200) or "The engine gave an empty answer.")
+        self.flush()
+        return 0 if reply.startswith("Queued") else 1
+
+    def ask_line(self, prompt):
+        self.say(prompt)
+        line = self.inp.readline()
+        return None if line is None else line.strip()
+
+    def cmd_send(self, line):
+        m = re.match(r"\s*\S+(?:\s+(\S+))?(?:\s+(.*\S))?\s*$", line)
+        call, text = (m.group(1), m.group(2)) if m else (None, None)
+        if not call:
+            call = self.ask_line("Call:")
+            if not call:
+                self.say("Cancelled. Nothing sent.")
+                return 1
+        if not text:
+            text = self.ask_line("Text:")
+            if not text:
+                self.say("Cancelled. Nothing sent.")
+                return 1
+        return self.send(call, text)
+
+    def cmd_reply(self, line):
+        m = re.match(r"\s*\S+\s+(\d+)(?:\s+(.*\S))?\s*$", line)
+        if not m:
+            self.say("Unknown: give reply N TEXT. Type help.")
+            return 2
+        e = self.numbers.get(int(m.group(1)))
+        if not e or e["dir"] != "in":
+            self.say(f"No message {m.group(1)} in. Type list.")
+            return 1
+        text = m.group(2) or self.ask_line("Text:")
+        if not text:
+            self.say("Cancelled. Nothing sent.")
+            return 1
+        return self.send(e["call"], text)
+
+    # -- the session
+    def opening(self):
+        try:
+            st = json.loads(ask(self.p["sock"], "state", self.timeout))
+            on = (isinstance(st, dict) and type(st.get("capability")) is int and st["capability"] in KNOWN_CAPABILITIES
+                  and st.get("transmit") is True)
+        except Exception:
+            on = False
+        self.say(f"Mail for {self.call}. {len(self.unread())} new. {'Sending on.' if on else 'Reading only.'}")
+
+    def command(self, line):
+        words = line.split()
+        if not words:
+            return None
+        w, rest = words[0].lower(), words[1:]
+        if w.isdigit() and not rest:
+            return self.cmd_read(int(w))
+        if w in ("quit", "q", "bye"):
+            return "quit"
+        if w in ("new", "n") and not rest:
+            return self.cmd_new()
+        if w in ("list", "l") and len(rest) <= 1:
+            return self.cmd_list(rest[0] if rest else None)
+        if w in ("read", "r") and len(rest) == 1 and rest[0].isdigit():
+            return self.cmd_read(int(rest[0]))
+        if w in ("sent", "s") and not rest:
+            return self.cmd_sent()
+        if w in ("heard", "h") and len(rest) <= 1:
+            return self.cmd_heard(rest[0].lower() if rest else "1h")
+        if w in ("status", "st") and not rest:
+            return self.cmd_status()
+        if w in ("more", "m") and not rest:
+            return self.more()
+        if w == "unread" and len(rest) == 1 and rest[0].isdigit():
+            return self.cmd_unread(int(rest[0]))
+        if w in ("help", "?") and not rest:
+            for h in HELP:
+                self.write(h)
+            self.flush()
+            return None
+        if w == "send":
+            return self.cmd_send(line)
+        if w == "reply":
+            return self.cmd_reply(line)
+        self.say(f"Unknown: {self.name(w)}. Type help.")
+        return None
+
+    def prompt(self):
+        if self.out_isatty():
+            self.out.write("Mail:")
+            self.flush()
+        else:
+            self.say("Mail:")
+
+    def run(self):
+        self.opening()
+        while True:
+            self.prompt()
+            line = self.inp.readline()
+            if line is None or self.command(line) == "quit":
+                self.say("Bye.")
+                return 0
+
+
+# ---------------------------------------------------------------- one-shot commands and the start
+
+def one_shot(box, args, mark):
+    cmd, rest = args[0].lower(), args[1:]
+    box.page = None
+    if cmd == "new" and not rest:
+        box.cmd_new(mark=mark)
+        return 0
+    if cmd == "list" and len(rest) <= 1:
+        return box.cmd_list(rest[0] if rest else None)
+    if cmd == "sent" and not rest:
+        box.cmd_sent()
+        return 0
+    if cmd == "heard" and len(rest) <= 1:
+        return box.cmd_heard(rest[0].lower() if rest else "1h")
+    if cmd == "status" and not rest:
+        return box.cmd_status()
+    if cmd == "read" and len(rest) == 1 and rest[0].isdigit():
+        # One-shot numbers are those of a whole list: every message, newest first.
+        box.numbers = {n: e for n, e in enumerate(reversed(box.poll()), 1)}
+        return box.cmd_read(int(rest[0]), mark=mark)
+    box.say(f"Unknown: {box.name(cmd)}. Type help.")
+    return 2
+
+
+def main(argv, inp=None, out=None, clock=time.time):
+    out = out or sys.stdout
+    p = paths()
+    refused = test_guard(p)
+    if refused:
+        out.write(refused + "\n")
+        return 1
+    args, opts = list(argv), []
+    while args and args[0].startswith("-"):
+        opts.append(args.pop(0))
+    if args and args[0].lower() == "send":
+        args.pop(0)
+        while args and args[0].startswith("-"):     # options only before CALL; after it, all is text
+            opts.append(args.pop(0))
+        args = ["send"] + args
+    if "--help" in opts or "-h" in opts:
+        for line in USAGE:
+            out.write(line + "\n")
+        return 0
+    if any(o not in ("--mark", "--yes") for o in opts):
+        out.write("Unknown option. Type aprs-mail --help.\n")
+        return 2
+    box = Mailbox(p, inp, out, clock)
+    if not args:
+        if opts:
+            out.write("Options go with a one-shot command.\n")
+            return 2
+        try:
+            return box.run()
+        except KeyboardInterrupt:
+            box.say("Bye.")
+            return 0
+    if args[0] == "send":
+        if len(args) < 3:
+            box.say("Usage: aprs-mail --yes send CALL TEXT.")
+            return 2
+        return box.send(args[1], " ".join(args[2:]), yes="--yes" in opts, one_shot=True)
+    return one_shot(box, args, "--mark" in opts)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

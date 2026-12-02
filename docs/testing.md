@@ -116,9 +116,32 @@ D750_CMD_PORT=4543 D750_PTT_PORT=4542 d750 status
 - `.venv/bin/python rttymodem.py selftest`: the RTTY modem encodes some text, adds noise, decodes it
   and compares. It needs the `.venv` (it uses numpy).
 - `python3 -I tests/d750-aprs-test.py`: KISS framing, AX.25, APRS positions, Mic-E, messages, the
-  plain lines and the restart notices. It opens no port and transmits nothing.
+  plain lines and the restart notices, and every guard on the station's own messages and
+  acknowledgements: the exact address, valid senders, the hourly acknowledgement caps, acknowledging
+  a message from APRS-IS by APRS-IS only, `auto_ack`, an acknowledgement that must match its sender
+  and number, `send` refused with transmit off, transmit and `auto_ack` saved by the socket, the
+  first minute after a start, a clock earlier than the saved state, expiry after 30 minutes, the
+  parts of a message expiring and failing together, the cap of 60 messages an hour and its monotonic
+  count, an unreadable outbox file kept aside as `.bad`, a second daemon refused by the lock, the try
+  saved before the frame goes, the 60 seconds before APRS-IS takes over, never going back to the
+  radio, the 30 seconds after a radio try, the destination rules, and control characters kept out of
+  the raw log. There is no TNC simulator: `tests/d750-sim.py` answers CAT only, so stand-ins inside
+  the test take the place of the serial port, the air and APRS-IS, and a clock that the test moves
+  takes the place of the wall clock, so nothing waits. Every settings, state, log and socket path is
+  moved into a throwaway folder before anything runs. It opens no port and transmits nothing.
 - `python3 -I tests/aprschat-test.py`: the chat, in line mode and on its screen. A stand-in for
   d750-aprs answers on a throwaway socket, and one check drives the screen in a pseudo terminal.
+- `python3 -I tests/aprs-mail-test.py`: the mailbox. A stand-in for d750-aprs answers on a throwaway
+  socket and records every line it gets; saved files stand in for the message log and two days of
+  packet logs. It checks the read marks, paging, the order of `heard` and its windows, that only `RX`
+  lines with a valid call count, that every line the mailbox prints passes the line rules, and that
+  the engine's logs stay unchanged byte for byte. For sending it checks that only `status`, `state`
+  and `send` reach the engine, that only the exact word `yes` sends, that piped input sends nothing
+  and input typed before the preview is flushed (in a real pseudo terminal too), that `--yes` after
+  the call is text, the refusals when the engine is down, transmit is off or `state` is unknown, that
+  "could not connect" and "no answer" give different lines, that the text sent is the text
+  previewed, and that no device path is opened and no network socket made. With `APRSMAIL_TEST`
+  set, the mailbox refuses paths outside the test folder, and the test checks that first.
 - `python3 -I tests/output-rules-test.py`: every line the `d750` verbs print, checked against the
   project's written output rules. It runs a fixed list of verbs, with the test bed from
   `tests/test-env.sh` running first, and uses the `d750` in the project's top folder, never the one
@@ -160,6 +183,7 @@ runs:
 - `tests/d750ctrl-tmux-test.py`, with tmux installed for it;
 - `tests/d750-aprs-test.py`;
 - `tests/aprschat-test.py`;
+- `tests/aprs-mail-test.py`;
 - `station/station-test.py`;
 - `station/notify-test.py`.
 
@@ -180,8 +204,9 @@ and the `.venv`.
 ## Settings
 
 The tests use these environment variables, and you can use them too: `D750_PORT`, `D750_PTT_PORT`,
-`D750_CMD_PORT`, `D750_XARA_PORT`, `D750_LOG_DIR`, `D750_CONF_DIR`, `APRSCHAT_MESSAGES`, `APRSCHAT_SOCK` and
-`APRSCHAT_STATE`. They are described on the [settings page](settings.md).
+`D750_CMD_PORT`, `D750_XARA_PORT`, `D750_LOG_DIR`, `D750_CONF_DIR`, `APRSCHAT_MESSAGES`, `APRSCHAT_SOCK`,
+`APRSCHAT_STATE`, `APRSMAIL_SOCK`, `APRSMAIL_LOGDIR`, `APRSMAIL_STATE`, `APRSMAIL_CONF` and `APRSMAIL_TEST`.
+They are described on the [settings page](settings.md).
 
 ## When something goes wrong
 
