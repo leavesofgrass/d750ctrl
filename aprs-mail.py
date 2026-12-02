@@ -40,27 +40,79 @@ WIDTH = lines.CELLS
 WINDOWS = {"15m": 900, "1h": 3600, "1d": 86400}
 RX_LINE = re.compile(r"(\d\d):(\d\d):(\d\d) RX ([A-Z0-9-]{3,9})>([^:\s]+):(.*)")
 
+MENU = [
+    "1. New messages.",
+    "2. All messages.",
+    "3. Read a message.",
+    "4. Sent messages.",
+    "5. Send a message.",
+    "6. Reply to a message.",
+    "7. Stations heard.",
+    "8. Station status.",
+    "9. Help.",
+    "0. Quit.",
+]
+CHOICES = {"1": "new", "2": "list", "3": "read", "4": "sent", "5": "send", "6": "reply", "7": "heard",
+           "8": "status", "9": "help", "0": "quit"}
+PROMPT = "Mail, choice: "               # at a terminal; written alone on a line elsewhere, without the space
+NEXT = "Type m for the menu."
+NEXT_LIST = "Type a message number to read it, or m."
+NEXT_MORE = "Type a message number, more, or m."
+NEXT_MORE_ROWS = "Type more, or m."
+HOW = "Type a number, then Enter."
+CANCEL_SEND = "Cancelled. Nothing was sent."
+NO_NUMBER = "No such message number. Type 2 to list them."
+NONE_YET = "No messages to read yet."
+# Why the opening says Reading only, from the line the send would refuse with.
+REASONS = {
+    "Not sent: sending needs a terminal.": "Sending needs a terminal.",
+    "Not sent: the engine is not running.": "The engine is not running.",
+    "Not sent: transmit is off.": "Transmit is off.",
+    "Sending waits for the engine update. Reading works.": "The engine needs an update.",
+}
+
 HELP = [
-    "Commands:",
-    "new or n: unread messages, oldest first.",
-    "list or l: every message, newest first.",
-    "list 50, or list CALL: fewer, or one call.",
-    "read N or r N, or N alone: one message.",
-    "sent or s: messages out and their state.",
-    "heard or h: stations heard, last hour.",
+    "Help: APRS mail, ten lines a page.",
+    "Mailbox: the APRS messages to you.",
+    "It reads what d750-aprs has logged.",
+    "Menu: a number or a word, then Enter.",
+    "1, new or n: messages not read yet.",
+    "2, list or l: all, newest first.",
+    "3, read or r: one message in full.",
+    "4, sent or s: sent messages and their state.",
+    "5, send: a message, step by step.",
+    "6, reply: answer a message to you.",
+    "7, heard or h: stations heard, 1 hour.",
+    "8, status or st: the engine and paths.",
+    "9, help or ?: this help.",
+    "0, quit, q or bye: leave the mailbox.",
+    "m, menu or Enter alone: the menu again.",
+    "After a list: a number reads that one.",
+    "more: the next 10 of a list.",
+    "read 3, list 50, list CALL: in one line.",
     "heard 15m or heard 1d: another window.",
-    "status or st: the engine and its paths.",
-    "send CALL TEXT: a message, with preview.",
-    "reply N TEXT: answer message N.",
-    "unread N: make message N unread again.",
-    "more or m: the next 10 of a list.",
-    "quit, q or bye: leave.",
+    "unread 3: message 3 is new again.",
+    "Sending: questions, then a preview.",
+    "Preview: exactly what will go.",
+    "Then type yes to send. Only yes sends.",
+    "Anything else cancels; nothing goes.",
+    "Typed ahead of the preview: dropped.",
+    "Questions: Enter alone or q cancels.",
+    "In one line: send CALL TEXT.",
+    "In one line: reply 3 TEXT.",
+    "Terminal: sending needs one, ssh -t.",
+    "Reading only: sending is off for now.",
+    "The reason is on the line after it.",
+    "Engine not running: start d750-aprs.",
+    "Transmit is off: d750-aprs transmit on.",
+    "Engine update: update d750-aprs.",
+    "Reading works in every one of these.",
 ]
 USAGE = [
-    "Usage: aprs-mail, then type help.",
+    "Usage: aprs-mail, then use the menu.",
     "One-shot: aprs-mail new, list N, read N,",
     "sent, heard 15m, 1h or 1d, or status.",
-    "Option first: --mark marks shown as read.",
+    "Option first: --mark marks them read.",
     "Send: aprs-mail --yes send CALL TEXT.",
 ]
 
@@ -217,6 +269,12 @@ class ReadMarks:
         self._locked(lambda s: s - {key})
 
 
+def number(word):
+    """A number typed in ASCII digits only, or None: str.isdigit() also takes such as a superscript two."""
+    word = (word or "").strip()
+    return int(word) if word and word.isascii() and word.isdigit() else None
+
+
 def key(entry):
     return f"{entry.get('t')}|{entry.get('call')}|{entry.get('id')}"
 
@@ -239,7 +297,11 @@ class Mailbox:
         self.hist = chat.History(os.path.join(p["logdir"], "messages.jsonl"))
         self.marks = ReadMarks(p["state"])
         self.numbers = {}             # item number -> entry, kept until a list shows something
-        self.pending = None           # the rest of a paged list, for more
+        self.pending = None           # the rest of a paged list or of the help, for more
+        self.list_mode = False        # right after a list of messages: a bare number reads one
+        self.interactive = False      # in the session, where the menu's choices can be named
+        self.hint_after = False       # whether the last command is followed by a next-step line
+        self.wants_menu = False       # m or menu was typed at a question: the menu follows the cancel
 
     # -- output
     def write(self, line):
@@ -319,6 +381,7 @@ class Mailbox:
             return
         if numbered:
             self.numbers = {}
+            self.list_mode = True
         self.pending = {"rows": rows, "pos": 0, "order": order, "render": render, "mark": mark, "numbered": numbered}
         self.more()
 
@@ -326,6 +389,18 @@ class Mailbox:
         pg = self.pending
         if not pg:
             self.say("Nothing more.")
+            return
+        if pg.get("kind") == "help":
+            chunk = HELP[pg["pos"]:pg["pos"] + self.page] if self.page else HELP[pg["pos"]:]
+            for line in chunk:
+                self.write(line)
+            pg["pos"] += len(chunk)
+            if pg["pos"] < len(HELP):
+                self.write("Type more, or m.")
+            else:
+                self.write("End of help. Type m for the menu.")
+                self.pending = None
+            self.flush()
             return
         rows, start = pg["rows"], pg["pos"]
         chunk = rows[start:start + self.page] if self.page else rows[start:]
@@ -338,7 +413,8 @@ class Mailbox:
         if changed:
             self.write("Some characters were changed.")
         if pg["pos"] < len(rows):
-            self.write(f"{pg['pos']} of {len(rows)}. Type more.")
+            # In the session the next-step line after it names more; one line, not two that disagree.
+            self.write(f"{pg['pos']} of {len(rows)}." if self.interactive else f"{pg['pos']} of {len(rows)}. Type more.")
         else:
             self.write(f"End. {len(rows)} shown, {pg['order']}.")
             self.pending = None
@@ -364,8 +440,8 @@ class Mailbox:
     def cmd_list(self, arg=None):
         rows = list(reversed(self.poll()))
         if arg:
-            if arg.isdigit():
-                rows = rows[:int(arg)]
+            if number(arg) is not None:
+                rows = rows[:number(arg)]
             else:
                 call = aprs.valid_call(arg)
                 if not call:
@@ -394,10 +470,22 @@ class Mailbox:
 
         self.show(rows, "newest first", render, "No messages sent.")
 
+    def no_such(self):
+        """The line for a number that names no message: none at all yet, or how to see the numbers."""
+        if not self.poll():
+            self.say(NONE_YET)
+        else:
+            self.say(NO_NUMBER if self.interactive else "No such message number.")
+
+    def ensure_numbers(self):
+        """Before any list was shown, numbers are those of a whole list: every message, newest first."""
+        if not self.numbers:
+            self.numbers = {n: e for n, e in enumerate(reversed(self.poll()), 1)}
+
     def cmd_read(self, n, mark=True):
         e = self.numbers.get(n)
         if not e:
-            self.say(f"No message {n}. Type list.")
+            self.no_such()
             return 1
         if e["dir"] == "in":
             self.write(f"{n}. From {self.name(e['call'])}, {self.when(e['t'])}.")
@@ -423,7 +511,7 @@ class Mailbox:
     def cmd_unread(self, n):
         e = self.numbers.get(n)
         if not e:
-            self.say(f"No message {n}. Type list.")
+            self.no_such()
             return 1
         if e["dir"] != "in":
             self.say(f"Not changed: {n} is a message out.")
@@ -604,8 +692,10 @@ class Mailbox:
         if not yes:
             self.inp.flush()               # whatever was typed or pasted before the preview is dropped
             self.say("Type yes to send. Anything else cancels.")
-            if self.inp.readline() != "yes":
-                self.say("Cancelled. Nothing sent.")
+            answer = self.inp.readline()
+            if answer != "yes":
+                self.wants_menu = (answer or "").strip().lower() in ("m", "menu")
+                self.cancel(CANCEL_SEND)
                 return 1
         try:
             reply = ask(self.p["sock"], f"send {call} {joined}", self.timeout)
@@ -624,91 +714,206 @@ class Mailbox:
         line = self.inp.readline()
         return None if line is None else line.strip()
 
+    def ask_answer(self, prompt):
+        """One guided question; None when the answer is empty, q, m, menu or the end of input. m and menu also
+        ask for the menu after the cancel line, so neither is ever taken as a call sign or a text."""
+        answer = self.ask_line(prompt)
+        if answer and answer.lower() in ("m", "menu"):
+            self.wants_menu = True
+            return None
+        if not answer or answer.lower() == "q":
+            return None
+        return answer
+
+    def cancel(self, words):
+        """The cancel line, then the menu when m or menu was the answer."""
+        self.say(words)
+        if self.wants_menu:
+            self.wants_menu = False
+            self.hint_after = self.list_mode = False
+            self.menu()
+
+    def send_refusal(self):
+        """The line a send would be refused with before any question, or None: the terminal first, then the
+        engine, as send() checks them. send() checks them all again before it sends."""
+        if not (self.inp.isatty() and self.out_isatty()):
+            return "Not sent: sending needs a terminal."
+        return self.sending_state()
+
     def cmd_send(self, line):
         m = re.match(r"\s*\S+(?:\s+(\S+))?(?:\s+(.*\S))?\s*$", line)
         call, text = (m.group(1), m.group(2)) if m else (None, None)
+        if call and text:
+            return self.send(call, text)           # the one-line form, as before
+        why = self.send_refusal()                  # nothing is asked when it could not go
+        if why:
+            self.say(why)
+            return 1
         if not call:
-            call = self.ask_line("Call:")
+            call = self.ask_answer("To which call sign?")
             if not call:
-                self.say("Cancelled. Nothing sent.")
+                self.cancel(CANCEL_SEND)
                 return 1
+        if not self.check_call(call):
+            self.say("Not sent. Not a call sign this mailbox sends to.")
+            return 1
+        text = self.ask_answer("Your message?")
         if not text:
-            text = self.ask_line("Text:")
-            if not text:
-                self.say("Cancelled. Nothing sent.")
-                return 1
+            self.cancel(CANCEL_SEND)
+            return 1
         return self.send(call, text)
 
     def cmd_reply(self, line):
-        m = re.match(r"\s*\S+\s+(\d+)(?:\s+(.*\S))?\s*$", line)
-        if not m:
+        m = re.match(r"\s*\S+(?:\s+(\S+))?(?:\s+(.*\S))?\s*$", line)
+        num, text = (m.group(1), m.group(2)) if m else (None, None)
+        if num is not None and number(num) is None:
             self.say("Unknown: give reply N TEXT. Type help.")
             return 2
-        e = self.numbers.get(int(m.group(1)))
+        if not any(e["dir"] == "in" for e in self.poll()):
+            self.say("No messages to reply to yet.")
+            return 1
+        self.ensure_numbers()
+        if num is None:
+            why = self.send_refusal()
+            if why:
+                self.say(why)
+                return 1
+            num = self.ask_answer("Which message number?")
+            if not num:
+                self.cancel(CANCEL_SEND)
+                return 1
+        e = self.numbers.get(number(num))
         if not e or e["dir"] != "in":
-            self.say(f"No message {m.group(1)} in. Type list.")
+            self.say("No such message to you. Type 2 to list them.")
             return 1
-        text = m.group(2) or self.ask_line("Text:")
         if not text:
-            self.say("Cancelled. Nothing sent.")
-            return 1
+            why = self.send_refusal()
+            if why:
+                self.say(why)
+                return 1
+            text = self.ask_answer("Your message?")
+            if not text:
+                self.cancel(CANCEL_SEND)
+                return 1
         return self.send(e["call"], text)
 
+    def cmd_read_ask(self):
+        """Choice 3: asks which message, then reads it."""
+        if not self.poll():
+            self.say(NONE_YET)
+            return 1
+        self.ensure_numbers()
+        answer = self.ask_answer("Which message number?")
+        if not answer:
+            self.cancel("Cancelled.")              # nothing was being sent
+            return 1
+        if number(answer) is None:
+            self.say(NO_NUMBER)
+            return 1
+        return self.cmd_read(number(answer))
+
+    def cmd_help(self):
+        self.pending = {"kind": "help", "pos": 0}
+        self.more()
+
     # -- the session
+    def menu(self):
+        for line in MENU:
+            self.write(line)
+        self.flush()
+
     def opening(self):
-        try:
-            st = json.loads(ask(self.p["sock"], "state", self.timeout))
-            on = (isinstance(st, dict) and type(st.get("capability")) is int and st["capability"] in KNOWN_CAPABILITIES
-                  and st.get("transmit") is True)
-        except Exception:
-            on = False
-        self.say(f"Mail for {self.call}. {len(self.unread())} new. {'Sending on.' if on else 'Reading only.'}")
+        inbound = self.inbound()
+        new = len(self.unread())
+        why = self.send_refusal()
+        self.write(f"APRS mail for {self.call}.")
+        if not inbound:
+            self.write("No messages yet.")
+            self.write(f"Mail sent to {self.call} shows up here.")
+        else:
+            count = "No new messages." if new == 0 else "1 new message." if new == 1 else f"{new} new messages."
+            self.write(f"{count} {len(inbound)} in all.")
+        if why:
+            self.write("Reading only.")
+            self.write(REASONS.get(why, "Sending is locked."))
+        else:
+            self.write("Sending is on.")
+        self.write(HOW)
+        self.menu()
 
     def command(self, line):
+        """One command typed at the prompt. Sets self.hint_after to whether a next-step line follows."""
+        self.hint_after = True
         words = line.split()
         if not words:
+            self.hint_after = self.list_mode = False
+            self.menu()
             return None
         w, rest = words[0].lower(), words[1:]
-        if w.isdigit() and not rest:
-            return self.cmd_read(int(w))
-        if w in ("quit", "q", "bye"):
+        if number(w) is not None and not rest:
+            n = number(w)
+            if (self.list_mode and n in self.numbers) or w not in CHOICES:
+                return self.cmd_read(n)            # right after a list, or a number past the menu
+            w = CHOICES[w]
+        if w in ("quit", "q", "bye") and not rest:
             return "quit"
-        if w in ("new", "n") and not rest:
-            return self.cmd_new()
-        if w in ("list", "l") and len(rest) <= 1:
-            return self.cmd_list(rest[0] if rest else None)
-        if w in ("read", "r") and len(rest) == 1 and rest[0].isdigit():
-            return self.cmd_read(int(rest[0]))
-        if w in ("sent", "s") and not rest:
-            return self.cmd_sent()
-        if w in ("heard", "h") and len(rest) <= 1:
-            return self.cmd_heard(rest[0].lower() if rest else "1h")
-        if w in ("status", "st") and not rest:
-            return self.cmd_status()
-        if w in ("more", "m") and not rest:
-            return self.more()
-        if w == "unread" and len(rest) == 1 and rest[0].isdigit():
-            return self.cmd_unread(int(rest[0]))
-        if w in ("help", "?") and not rest:
-            for h in HELP:
-                self.write(h)
-            self.flush()
+        if w in ("m", "menu") and not rest:
+            self.hint_after = self.list_mode = False
+            self.menu()
             return None
+        if w in ("help", "?") and not rest:
+            self.hint_after = self.list_mode = False
+            return self.cmd_help()
+        if w == "more" and not rest:
+            if self.pending and self.pending.get("kind") == "help":
+                self.hint_after = False
+            return self.more()
+        if w in ("read", "r") and len(rest) == 1 and number(rest[0]) is not None:
+            return self.cmd_read(number(rest[0]))
+        if w in ("read", "r") and not rest:
+            return self.cmd_read_ask()
+        if w == "unread" and len(rest) == 1 and number(rest[0]) is not None:
+            return self.cmd_unread(number(rest[0]))
         if w == "send":
             return self.cmd_send(line)
         if w == "reply":
             return self.cmd_reply(line)
+        # The lists and status end the numbers' list meaning; a list that shows messages turns it on again.
+        if w in ("new", "n") and not rest:
+            self.list_mode = False
+            return self.cmd_new()
+        if w in ("list", "l") and len(rest) <= 1:
+            self.list_mode = False
+            return self.cmd_list(rest[0] if rest else None)
+        if w in ("sent", "s") and not rest:
+            self.list_mode = False
+            return self.cmd_sent()
+        if w in ("heard", "h") and len(rest) <= 1:
+            self.list_mode = False
+            return self.cmd_heard(rest[0].lower() if rest else "1h")
+        if w in ("status", "st") and not rest:
+            self.list_mode = False
+            return self.cmd_status()
+        self.hint_after = False                    # the line below says what to do; nothing else happens
         self.say(f"Unknown: {self.name(w)}. Type help.")
         return None
 
+    def hint(self):
+        pg = self.pending
+        if pg and pg.get("kind") != "help":
+            self.say(NEXT_MORE if pg["numbered"] else NEXT_MORE_ROWS)
+        else:
+            self.say(NEXT_LIST if self.list_mode else NEXT)
+
     def prompt(self):
         if self.out_isatty():
-            self.out.write("Mail:")
+            self.out.write(PROMPT)               # the answer is typed after the space
             self.flush()
         else:
-            self.say("Mail:")
+            self.say(PROMPT.rstrip())            # a line of its own: no space at its end
 
     def run(self):
+        self.interactive = True
         self.opening()
         while True:
             self.prompt()
@@ -716,6 +921,8 @@ class Mailbox:
             if line is None or self.command(line) == "quit":
                 self.say("Bye.")
                 return 0
+            if self.hint_after:
+                self.hint()
 
 
 # ---------------------------------------------------------------- one-shot commands and the start
@@ -735,10 +942,10 @@ def one_shot(box, args, mark):
         return box.cmd_heard(rest[0].lower() if rest else "1h")
     if cmd == "status" and not rest:
         return box.cmd_status()
-    if cmd == "read" and len(rest) == 1 and rest[0].isdigit():
+    if cmd == "read" and len(rest) == 1 and number(rest[0]) is not None:
         # One-shot numbers are those of a whole list: every message, newest first.
         box.numbers = {n: e for n, e in enumerate(reversed(box.poll()), 1)}
-        return box.cmd_read(int(rest[0]), mark=mark)
+        return box.cmd_read(number(rest[0]), mark=mark)
     box.say(f"Unknown: {box.name(cmd)}. Type help.")
     return 2
 

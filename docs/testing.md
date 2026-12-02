@@ -140,7 +140,15 @@ D750_CMD_PORT=4543 D750_PTT_PORT=4542 d750 status
   and input typed before the preview is flushed (in a real pseudo terminal too), that `--yes` after
   the call is text, the refusals when the engine is down, transmit is off or `state` is unknown, that
   "could not connect" and "no answer" give different lines, that the text sent is the text
-  previewed, and that no device path is opened and no network socket made. With `APRSMAIL_TEST`
+  previewed, and that no device path is opened and no network socket made. For the menu it checks
+  the opening and its reason for "Reading only", that each number and its word do the same, the
+  line after every command that says what next, that a number right after a list reads a message,
+  the guided questions and their cancels, the help's pages, and, at a terminal and in a real pseudo
+  terminal, that `5`, a call sign, a text and `yes` pasted in one block send nothing; a number alone
+  never sends, and without a terminal the guided send refuses before it asks. A guided reply
+  answered `no` sends nothing, `m` at any question cancels and prints the menu, and numbers in
+  anything but ASCII digits get a plain line. Every wait on a program the test starts has a time
+  limit; past it the program is stopped and the check fails. With `APRSMAIL_TEST`
   set, the mailbox refuses paths outside the test folder, and the test checks that first.
 - `python3 -I tests/output-rules-test.py`: every line the `d750` verbs print, checked against the
   project's written output rules. It runs a fixed list of verbs, with the test bed from

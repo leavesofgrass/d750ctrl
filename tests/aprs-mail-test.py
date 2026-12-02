@@ -13,6 +13,7 @@ import json
 import os
 import pty
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -205,7 +206,10 @@ class Out:
         return self.tty
 
     def lines(self):
-        return [x for x in self.text.split("\n") if x != ""]
+        # At a terminal the prompt has no line end; the typed answer and its Enter follow it there, and not here,
+        # so the prompt is split off as its own line.
+        text = self.text.replace("Mail, choice: ", "Mail, choice:\n") if self.tty else self.text
+        return [x for x in text.split("\n") if x != ""]
 
 
 class In:
@@ -226,9 +230,9 @@ class In:
 boxes = []
 
 
-def box(items=(), tty=False, page=mail.PAGE):
+def box(items=(), tty=False, page=mail.PAGE, **where):
     out = Out(tty)
-    b = mail.Mailbox(mail.paths(), In(items, tty), out, clock=lambda: NOW, timeout=0.5, page=page)
+    b = mail.Mailbox(dict(mail.paths(), **where), In(items, tty), out, clock=lambda: NOW, timeout=0.5, page=page)
     boxes.append(out)
     return b, out
 
@@ -237,16 +241,35 @@ def new_lines(out, start=0):
     return out.lines()[start:]
 
 
-# ---------------------------------------------------------------- reading
+# ---------------------------------------------------------------- the opening and the menu
+EMPTY_LOG = os.path.join(tmp, "empty-log")
+os.makedirs(EMPTY_LOG)
+EMPTY_STATE = os.path.join(tmp, "empty-state.json")
+MENU = ["1. New messages.", "2. All messages.", "3. Read a message.", "4. Sent messages.", "5. Send a message.",
+        "6. Reply to a message.", "7. Stations heard.", "8. Station status.", "9. Help.", "0. Quit."]
 eng["state"] = state()
-b, out = box()
+b, out = box(tty=True)
 b.opening()
-check("the opening line", out.lines(), ["Mail for W7TST-2. 4 new. Sending on."])
-eng["state"] = state(capability=99)
-b2, out2 = box()
-b2.opening()
-check("an unknown capability: reading only", out2.lines(), ["Mail for W7TST-2. 4 new. Reading only."])
-eng["state"] = state()
+check("the opening, how to choose, then the menu", out.lines(),
+      ["APRS mail for W7TST-2.", "4 new messages. 4 in all.", "Sending is on.", "Type a number, then Enter."] + MENU)
+b, out = box(tty=True, logdir=EMPTY_LOG, state=EMPTY_STATE)
+b.opening()
+check("the opening with no message at all", out.lines()[:4], ["APRS mail for W7TST-2.", "No messages yet.",
+                                                              "Mail sent to W7TST-2 shows up here.", "Sending is on."])
+for name, setup, why in (
+        ("an unknown capability", lambda: eng.__setitem__("state", state(capability=99)), "The engine needs an update."),
+        ("transmit off", lambda: eng.__setitem__("state", state(transmit=False)), "Transmit is off."),
+        ("the engine down", lambda: os.environ.__setitem__("APRSMAIL_SOCK", os.path.join(tmp, "none.sock")),
+         "The engine is not running.")):
+    setup()
+    b, out = box(tty=True)
+    b.opening()
+    check(f"the opening says reading only and why: {name}", out.lines()[2:4], ["Reading only.", why])
+    os.environ["APRSMAIL_SOCK"] = SOCK
+    eng["state"] = state()
+b, out = box(tty=False)
+b.opening()
+check("the opening without a terminal: reading only, and why", out.lines()[2:4], ["Reading only.", "Sending needs a terminal."])
 
 added = []
 real_add = b.marks.add
@@ -356,9 +379,107 @@ check("status names the zone", out.lines()[5].startswith("Times are in "), True)
 # The session, as typed, with the prompt.
 b, out = box(["new", "1", "bogus", "list W7XYZ-99", "help", "more", "q"])
 check("the session ends 0", b.run(), 0)
-check("the prompt is Mail:", out.lines().count("Mail:"), 7)
+check("the prompt is Mail, choice:", out.lines().count("Mail, choice:"), 7)
 check("unknown words", "Unknown: bogus. Type help." in out.lines(), True)
 check("bye", out.lines()[-1], "Bye.")
+b, out = box(["q"], tty=True)
+b.run()
+check("at a terminal the prompt ends with a space, for the answer", out.text.count("Mail, choice: "), 1)
+b, out = box(["q"], tty=False)
+b.run()
+check("piped, the prompt is a line of its own with no space at its end", out.lines()[-2], "Mail, choice:")
+
+
+def session(items, tty=False, **kw):
+    """A whole session; its lines after the opening and the menu, with the prompts left out."""
+    b, out = box(items, tty, **kw)
+    b.run()
+    shown = out.lines()
+    return b, [x for x in shown[shown.index("0. Quit.") + 1:] if x != "Mail, choice:"]
+
+
+b, shown = session(["8", "0"])
+check("8 is status, then one line says what next", shown[:2] + shown[-2:], ["Engine running.", "Transmit on.",
+                                                                           "Type m for the menu.", "Bye."])
+b, shown = session(["status", "quit"])
+check("the old word works as the number does", shown[-2:], ["Type m for the menu.", "Bye."])
+b, shown = session(["m", ""])
+check("m and an empty line print the menu again, and nothing more", shown, MENU + MENU + ["Bye."])
+b, shown = session(["menu"])
+check("menu prints the menu", shown, MENU + ["Bye."])
+b, shown = session(["list K7ABC", "1", "q"])
+check("after a list: a line says how to read", shown[4], "Type a message number to read it, or m.")
+check("then a bare number reads that message", shown[5:7], ["1. From K7ABC, 17:10.", "By internet, number 2."])
+check("and the same line after it", shown[-2], "Type a message number to read it, or m.")
+b, shown = session(["list K7ABC", "8", "q"])
+check("after a list, a number not on it is the menu's choice", shown[5], "Engine running.")
+b, shown = session(["list K7ABC", "status", "1", "q"])
+after_status = shown[shown.index("Type m for the menu.") + 1]
+check("after another command, 1 is new messages again", after_status.startswith("1. New.") or after_status == "No new messages.", True)
+check("not a read of message 1", any(x == "1. From K7ABC, 17:10." for x in shown), False)
+b, shown = session(["2", "more", "12", "0"])
+check("2 lists everything; 12 reads the twelfth", shown[-5:-3], ["12. To W7XYZ, 12:26.", "Waiting."])
+b, shown = session(["99"])
+check("a number past the menu, with no such message", shown[0], "No such message number. Type 2 to list them.")
+b, shown = session(["3", "2", "q"])
+check("3 asks which message", shown[0], "Which message number?")
+check("and reads it, numbered as a whole list", shown[1], "2. To W7XYZ, 17:40.")
+b, shown = session(["3", ""])
+check("an empty answer cancels", shown[:2], ["Which message number?", "Cancelled."])
+b, shown = session(["3", "q"])
+check("q cancels", shown[1], "Cancelled.")
+b, shown = session(["3", "99"])
+check("no such number says what to do", shown[1], "No such message number. Type 2 to list them.")
+b, shown = session(["3"], logdir=EMPTY_LOG, state=EMPTY_STATE)
+check("3 with no messages at all says so", shown[0], "No messages to read yet.")
+b, shown = session(["12", "read 1"], logdir=EMPTY_LOG, state=EMPTY_STATE)
+check("a number or read N with no messages at all says so", shown[0::2][:2], ["No messages to read yet."] * 2)
+b, shown = session(["6"], logdir=EMPTY_LOG, state=EMPTY_STATE)
+check("6 with no messages at all says so", shown[0], "No messages to reply to yet.")
+b, shown = session(["1"], logdir=EMPTY_LOG, state=EMPTY_STATE)
+check("1 with no messages at all", shown[:2], ["No new messages.", "Type m for the menu."])
+
+b, shown = session(["9", "more", "more", "more", "q"], page=10)
+pages = [i for i, x in enumerate(shown) if x == "Type more, or m."]
+check("9 prints the help ten lines a page", (shown[0], pages[0]), (mail.HELP[0], 10))
+check("each page ends Type more, or m.", len(pages), 3)
+check("the help ends with its own line, not a second hint", shown[-2], "End of help. Type m for the menu.")
+check("the whole help was printed", [x for x in shown if x in mail.HELP], mail.HELP)
+for word in ("help", "?"):
+    b, shown = session([word])
+    check(f"{word} is the help", shown[0], mail.HELP[0])
+b, shown = session(["9", "m"])
+check("m leaves the help for the menu", shown[11:21], MENU)
+check("help names choice 4 so", "4, sent or s: sent messages and their state." in mail.HELP, True)
+at = mail.HELP.index("Reading only: sending is off for now.")
+check("help says the reason is on the line after Reading only", mail.HELP[at + 1], "The reason is on the line after it.")
+
+# Numbers in ASCII digits only; anything else gets a plain line, and the session goes on.
+b, shown = session(["²", "read ²", "unread ²", "list ²", "q"])
+check("a superscript two at the prompt is unknown, plainly", shown[0], "Unknown: ?. Type help.")
+check("read, unread and list with one: unknown too", [x for x in shown if x.startswith("Unknown")],
+      ["Unknown: ?. Type help.", "Unknown: read. Type help.", "Unknown: unread. Type help.", "Unknown: ?. Type help."])
+check("and the session goes on to its end", shown[-1], "Bye.")
+b, shown = session(["3", "²", "q"])
+check("a superscript two at Which message number? says what to do", shown[1], "No such message number. Type 2 to list them.")
+b, shown = session(["3", "１", "q"])
+check("a full-width one is not a number either", shown[1], "No such message number. Type 2 to list them.")
+check("number() takes ASCII digits only", [mail.number(x) for x in ("12", " 3 ", "²", "٣", "", None, "1a")],
+      [12, 3, None, None, None, None, None])
+
+# A list with more to show ends in one line that names a number, more and m.
+b, shown = session(["2", "more", "q"])
+cut = shown.index("10 of 12.")
+check("a page of a list: the count, then one next-step line", shown[cut:cut + 2], ["10 of 12.", "Type a message number, more, or m."])
+check("no line says Type more. alone in the session", any(x.endswith("Type more.") for x in shown), False)
+check("at the end of the list, the line to read", shown[-2], "Type a message number to read it, or m.")
+b, shown = session(["7", "q"], page=2)
+check("a page of stations heard names more and m", shown[2:4], ["2 of 5.", "Type more, or m."])
+
+# m or menu at any question: the cancel line, then the menu; never a call sign or a text.
+b, shown = session(["3", "m", "q"])
+check("m at Which message number? cancels and prints the menu", shown[1:12], ["Cancelled."] + MENU)
+check("and no next-step line after the menu", shown[12], "Bye.")
 
 # ---------------------------------------------------------------- sending, and its guards
 LONG = "word " * 20
@@ -376,11 +497,11 @@ for answer in ("", None, "yes please", "Yes", " yes"):
     b, out = box([answer] if answer is not None else [], tty=True)
     b.inp.flush = lambda: None                      # the answer is typed after the preview here
     b.send("W7XYZ", "hi")
-    check(f"{answer!r} cancels", out.lines()[-1], "Cancelled. Nothing sent.")
+    check(f"{answer!r} cancels", out.lines()[-1], "Cancelled. Nothing was sent.")
 check("nothing sent without the exact yes", sends(), [])
 b, out = box(["yes"], tty=True)
 b.send("W7XYZ", "hi")
-check("typed ahead of the preview: flushed, so nothing sent", (sends(), out.lines()[-1]), ([], "Cancelled. Nothing sent."))
+check("typed ahead of the preview: flushed, so nothing sent", (sends(), out.lines()[-1]), ([], "Cancelled. Nothing was sent."))
 b, out = box([], tty=True)
 b.inp.flush = lambda: b.inp.items.append("yes")     # yes typed after the preview
 check("the exact yes sends", b.send("W7XYZ", LONG), 0)
@@ -445,6 +566,98 @@ b.inp.flush = lambda: b.inp.items.append("no")
 b.cmd_reply(f"reply {first_in} thanks")
 check("reply shows the call it takes from the message", new_lines(out, n0)[0], "To: W7QQQ.")
 
+
+# Guided sending: questions one a line, then the same preview, flush and yes as the one-line send.
+def guided(items, tty=True, yes_after=False, **kw):
+    """A whole session; its lines after the menu without prompts, and the send lines the stand-in got."""
+    before_sends = len(sends())
+    b, out = box(items, tty, **kw)
+    if yes_after:
+        b.inp.flush = lambda: b.inp.items.append("yes")   # yes typed after the preview, by hand
+    b.run()
+    shown = out.lines()
+    shown = [x for x in shown[shown.index("0. Quit.") + 1:] if x != "Mail, choice:"]
+    return shown, sends()[before_sends:]
+
+
+shown, sent = guided(["5", "W7XYZ", "hello there"], yes_after=True)
+check("5 asks the call, then the message, then previews", shown[:6],
+      ["To which call sign?", "Your message?", "To: W7XYZ.", "Parts: 1.", "Part 1:", "hello there"])
+check("then asks for yes, and sends exactly the preview", (shown[6:8], sent),
+      (["Type yes to send. Anything else cancels.", "Queued as 12."], ["send W7XYZ hello there"]))
+check("then says what next", shown[-2], "Type m for the menu.")
+shown, sent = guided(["send", "W7XYZ", "hello"], yes_after=True)
+check("send alone asks as 5 does", (shown[:2], sent), (["To which call sign?", "Your message?"], ["send W7XYZ hello"]))
+shown, sent = guided(["send W7XYZ", "hello"], yes_after=True)
+check("send CALL asks only the message", (shown[0], sent), ("Your message?", ["send W7XYZ hello"]))
+shown, sent = guided(["5", "W7XYZ", "hi", "yes"])
+check("5, a call, a text and yes pasted in one block: nothing sent", (sent, "Cancelled. Nothing was sent." in shown), ([], True))
+for name, items in (("an empty call", ["5", ""]), ("q for the call", ["5", "q"]), ("an empty message", ["5", "W7XYZ", ""]),
+                    ("q for the message", ["5", "W7XYZ", "Q"]), ("the end of input", ["5", "W7XYZ"]),
+                    ("an empty message number", ["list K7ABC", "6", ""]), ("q for the reply text", ["list K7ABC", "reply 1", "q"])):
+    shown, sent = guided(items, yes_after=True)
+    check(f"guided: {name} cancels", (mail.CANCEL_SEND in shown, sent), (True, []))
+shown, sent = guided(["5", "W7TST-2", "hi"], yes_after=True)
+check("guided: the station's own call is refused before the message is asked",
+      (shown[:2], "Your message?" in shown, sent), (["To which call sign?", "Not sent. Not a call sign this mailbox sends to."], False, []))
+shown, sent = guided(["5", "W7XYZ", "hi", "yes"], tty=False)
+check("guided without a terminal: refused as the one-line send is, nothing asked",
+      (shown[0], "To which call sign?" in shown, sent), ("Not sent: sending needs a terminal.", False, []))
+for name, setup, words in (
+        ("engine down", lambda: os.environ.__setitem__("APRSMAIL_SOCK", os.path.join(tmp, "none.sock")),
+         "Not sent: the engine is not running."),
+        ("transmit off", lambda: eng.__setitem__("state", state(transmit=False)), "Not sent: transmit is off."),
+        ("state unknown", lambda: eng.__setitem__("state", state(capability=2)), "Sending waits for the engine update. Reading works.")):
+    setup()
+    for first in ("5", "6"):
+        shown, sent = guided([first, "W7XYZ", "hi"], yes_after=True)
+        check(f"guided {first}, {name}: refused before any question", (shown[0], sent), (words, []))
+    os.environ["APRSMAIL_SOCK"] = SOCK
+    eng["state"] = state()
+shown, sent = guided(["list K7ABC", "6", "1", "thanks"], yes_after=True)
+check("6 asks which message, then the message", [x for x in shown if x.endswith("?")],
+      ["Which message number?", "Your message?"])
+check("and replies to its sender", (shown[shown.index("Your message?") + 1], sent), ("To: K7ABC.", ["send K7ABC thanks"]))
+shown, sent = guided(["list K7ABC", "reply 1", "thanks"], yes_after=True)
+check("reply N asks only the message", sent, ["send K7ABC thanks"])
+shown, sent = guided(["6", "1"], yes_after=True)
+check("6 on a message out says so", (shown[1], sent), ("No such message to you. Type 2 to list them.", []))
+for d in "0123456789":
+    shown, sent = guided([d], yes_after=True)
+    check(f"the number {d} alone sends nothing", sent, [])
+shown, sent = guided(list("5631207849"), yes_after=True)
+check("every number in a row sends nothing", sent, [])
+
+# A guided reply needs the yes typed after the preview, as every send does.
+b, out = box(["list K7ABC", "6", "1", "thanks", "no"], tty=True)
+before_sends = len(sends())
+b.inp.flush = lambda: None                      # nothing typed ahead: the no is typed after the preview
+b.run()
+check("6, a number, a text, then no: nothing sent", (sends()[before_sends:], "To: K7ABC." in out.lines(),
+                                                     mail.CANCEL_SEND in out.lines()), ([], True, True))
+shown, sent = guided(["list K7ABC", "reply 1", "thanks"])
+check("reply N, a text, then the end of input: nothing sent", sent, [])
+shown, sent = guided(["send W7XYZ hi"])
+check("the one-line send, then the end of input: nothing sent", (sent, shown[-3]), ([], mail.CANCEL_SEND))
+
+# m or menu at a sending question: the cancel line, the menu, and never taken as a call sign or a text.
+for name, items, at in (("the call", ["5", "m"], "To which call sign?"),
+                        ("the message", ["5", "W7XYZ", "menu"], "Your message?"),
+                        ("the reply number", ["list K7ABC", "6", "M"], "Which message number?"),
+                        ("the reply text", ["list K7ABC", "reply 1", "m"], "Your message?")):
+    shown, sent = guided(items + ["q"], yes_after=True)
+    cut = shown.index(at)
+    check(f"m at {name}: cancelled, then the menu, nothing sent", (shown[cut + 1:cut + 12], shown[cut + 12], sent),
+          ([mail.CANCEL_SEND] + MENU, "Bye.", []))
+    check(f"m at {name} is not a call sign", any("Not a call sign" in x for x in shown), False)
+b, out = box(["5", "W7XYZ", "hello", "m", "q"], tty=True)
+b.inp.flush = lambda: None
+before_sends = len(sends())
+b.run()
+shown = out.lines()
+cut = shown.index("Type yes to send. Anything else cancels.")
+check("m at the yes: cancelled, then the menu", (shown[cut + 1:cut + 12], sends()[before_sends:]), ([mail.CANCEL_SEND] + MENU, []))
+
 # One-shot commands.
 got.clear()
 out = Out()
@@ -476,11 +689,15 @@ check("two sessions merge their marks", m1.load(), {"a", "b"})
 
 # ---------------------------------------------------------------- the real program: a pipe and a terminal
 env = dict(os.environ)
-p = subprocess.run([sys.executable, "-I", os.path.join(TOP, "aprs-mail.py")], input="send W7XYZ hi\nyes\nquit\n",
-                   env=env, capture_output=True, text=True, timeout=30)
-check("piped program: refused, nothing sent", ("Not sent: sending needs a terminal." in p.stdout, sends()),
+try:                                          # run() stops the child at its time limit; then a Fail, not a hang
+    piped = subprocess.run([sys.executable, "-I", os.path.join(TOP, "aprs-mail.py")], input="send W7XYZ hi\nyes\nquit\n",
+                           env=env, capture_output=True, text=True, timeout=30).stdout
+except subprocess.TimeoutExpired:
+    piped = ""
+    check("the piped program ended by itself", False, True)
+check("piped program: refused, nothing sent", ("Not sent: sending needs a terminal." in piped, sends()),
       (True, ["send W7XYZ hi"]))
-said.extend(x for x in p.stdout.split("\n") if x)
+said.extend(x for x in piped.split("\n") if x)
 
 got.clear()
 pid, fd = pty.fork()
@@ -502,19 +719,56 @@ def pump(until, seconds=10):
                 return
 
 
-pump(b"Mail:")
+def finish(name, seconds=10):
+    """Wait for the child program at most seconds; past that, stop it and say Fail. A wait never hangs."""
+    end = time.time() + seconds
+    done = False
+    while time.time() < end and not done:
+        try:
+            done = os.waitpid(pid, os.WNOHANG)[0] == pid
+        except ChildProcessError:
+            done = True
+        if not done:
+            pump(b"\0never\0", 0.1)             # keep reading, so the child cannot block on a full terminal
+    if not done:
+        os.kill(pid, signal.SIGKILL)
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+    os.close(fd)
+    check(f"the program in a terminal ended by itself: {name}", done, True)
+
+
+pump(b"Mail, choice:")
 os.write(fd, b"send W7XYZ hi\nyes\n")           # yes typed ahead, in the same write
 pump(b"Type yes to send")
 time.sleep(0.3)
 os.write(fd, b"nope\n")
-pump(b"Cancelled. Nothing sent.")
+pump(b"Cancelled. Nothing was sent.")
 os.write(fd, b"quit\n")
 pump(b"Bye.")
-try:
-    os.waitpid(pid, 0)
-except ChildProcessError:
-    pass
-check("in a terminal, a yes typed before the preview is flushed", (b"Cancelled. Nothing sent." in screen, sends()), (True, []))
+finish("the one-line send")
+check("in a terminal, a yes typed before the preview is flushed", (b"Cancelled. Nothing was sent." in screen, sends()), (True, []))
+
+# The guided send in a real terminal: 5, a call sign, a text and yes pasted in one block.
+pid, fd = pty.fork()
+if pid == 0:
+    os.execve(sys.executable, [sys.executable, "-I", os.path.join(TOP, "aprs-mail.py")], dict(env, TERM="dumb"))
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+screen = b""
+pump(b"Mail, choice:")
+os.write(fd, b"5\nW7XYZ\nhi\nyes\n")
+pump(b"Type yes to send")
+time.sleep(0.3)
+os.write(fd, b"nope\n")
+pump(b"Cancelled. Nothing was sent.")
+os.write(fd, b"0\n")
+pump(b"Bye.")
+finish("the pasted guided send")
+check("in a terminal, the pasted guided block asked its questions", (b"To which call sign?" in screen, b"To: W7XYZ." in screen),
+      (True, True))
+check("and the pasted yes was flushed, so nothing sent", (b"Cancelled. Nothing was sent." in screen, sends()), (True, []))
 
 # ---------------------------------------------------------------- what holds for everything above
 check("the stand-in got only status, state and send", sorted({x.split(" ")[0] for x in every} - {"status", "state", "send"}), [])

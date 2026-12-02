@@ -36,6 +36,22 @@
   display over SSH. Reading needs nothing new; sending stays locked until d750-aprs answers
   `state`, and needs a terminal, a preview and a typed `yes`. New test `tests/aprs-mail-test.py`,
   run by the workflow.
+- New in aprs-mail: a numbered menu (1 to 9, and 0 to quit), the prompt "Mail, choice:", and an
+  opening that names the station, counts the messages ("No messages yet." when there are none) and
+  says "Sending is on." or "Reading only." with the reason. After every command one line says what
+  to do next; right after a list, a number reads that message. Choices 3, 5 and 6 ask for what they
+  need, one question a line; Enter alone or `q` cancels. The help is in the program, ten lines a
+  page. Sending is unchanged: the guided send refuses before it asks anything when it could not go,
+  and then shows the same preview, flushes the same way and needs the same `yes`. The page
+  `docs/aprs-mail.md` is now a how-to, with a first session shown as it reads.
+- Changed in aprs-mail, after its review: the opening ends "Type a number, then Enter." before the
+  menu, and the prompt is "Mail, choice: " with a space for the answer. A page of a list ends with
+  one line, "Type a message number, more, or m." Every cancel reads "Cancelled. Nothing was sent."
+  (plain "Cancelled." where nothing was being sent), and `m` or `menu` at any question cancels and
+  prints the menu, never taken as a call sign or a text. Numbers are read in ASCII digits only; a
+  character such as a superscript two gets a plain line instead of ending the session. The test now
+  proves a guided reply needs the typed `yes`, and every wait on a program it starts has a time
+  limit, stops the program and fails.
 
 - Changed: d750d's command port refuses a whole line that holds anything but letters, digits, the
   space and `, . - / +` (a carriage return inside a line, a semicolon and every control character
