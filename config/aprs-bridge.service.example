@@ -1,0 +1,17 @@
+# The user service for aprs-bridge. aprs-bridge-setup writes it to ~/.config/systemd/user/aprs-bridge.service
+# with @HERE@, @LISTEN@ and @ALLOW@ filled in, from aprs-bridge-setup --listen ADDRESS --allow ADDRESS. The
+# bridge listens on the station computer's home address only, and takes requests from the page's server's
+# address only; both are on the ExecStart line. It retries while the home address is not up yet, and the
+# service starts it again whenever it stops, without a limit.
+[Unit]
+Description=aprs-bridge: the roost's way to APRS messages, through d750-aprs
+After=d750-aprs.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 -I @HERE@/aprs-bridge.py --listen @LISTEN@ --port 8010 --allow @ALLOW@
+Restart=always
+RestartSec=10s
+
+[Install]
+WantedBy=default.target

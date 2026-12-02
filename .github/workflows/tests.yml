@@ -97,6 +97,9 @@ jobs:
       - name: APRS mailbox (aprs-mail-test.py)
         run: python3 -I tests/aprs-mail-test.py
 
+      - name: APRS bridge for the roost (aprs-bridge-test.py)
+        run: python3 -I tests/aprs-bridge-test.py
+
       - name: The station tool, with fake services (station-test.py)
         run: python3 -I station/station-test.py
 

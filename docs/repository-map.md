@@ -67,6 +67,13 @@ The tests never touch a radio. They run against `tests/d750-sim.py`, a pretend r
 - `aprs-mail`: the wrapper script that starts `aprs-mail.py`.
 - `aprs-mail.py`: the APRS mailbox, one line at a time like a BBS, over SSH. It shares aprschat's
   history reader. See [aprs-mail](aprs-mail.md).
+- `aprs-bridge`: the wrapper script that starts `aprs-bridge.py`.
+- `aprs-bridge.py`: the station's half of APRS messages on the roost's web page: a small signed web
+  service that reads the messages and sends one checked message through d750-aprs. It builds the
+  mailbox's `Mailbox`. See [aprs-bridge](aprs-bridge.md).
+- `aprs-bridge-setup`: makes the bridge's key, places its user unit and starts it; reports only until
+  the word `go`.
+- `config/aprs-bridge.service.example`: the bridge's user unit, which `aprs-bridge-setup` fills in.
 
 ## Pictures and text through the sound card
 
@@ -131,6 +138,8 @@ All of these are explained on [Testing](testing.md).
 - `tests/d750-aprs-test.py`: the APRS program's checks. Nothing in it opens a port or transmits.
 - `tests/aprschat-test.py`: the chat's checks, in line mode and on its screen.
 - `tests/aprs-mail-test.py`: the mailbox's checks, with a stand-in engine and saved logs.
+- `tests/aprs-bridge-test.py`: the bridge's checks, on 127.0.0.1 with a stand-in engine, saved logs and
+  a stand-in systemctl.
 - `station/station-test.py`: the station tool, with fake services.
 - `station/notify-test.py`: notify, with a fake curl.
 - `tests/modes-test.sh`: an SSTV and RTTY round trip over a virtual sound device. It needs a sound

@@ -30,6 +30,8 @@ This is the index of every page. Each line says what the page answers.
 - [d750-aprs](aprs.md): how do I run APRS through the radio's TNC, as a beacon, iGate or digipeater?
 - [aprschat](aprschat.md): how do I send and read APRS messages from the terminal?
 - [aprs-mail](aprs-mail.md): how do I read APRS messages line by line, like a BBS, over SSH?
+- [aprs-bridge](aprs-bridge.md): how does the roost's web page read and send APRS messages through
+  the station, and how do I install and stop it?
 - [d750-sstv and d750-rtty](sstv-and-rtty.md): how do I send or receive a picture or a line of text?
 - [VARA and chat](vara-and-chat.md): how do I send a VarAC frame and open the chat windows?
 - [radiogram](radiogram.md): how do I write, check and log an NTS radiogram?

@@ -150,6 +150,16 @@ D750_CMD_PORT=4543 D750_PTT_PORT=4542 d750 status
   anything but ASCII digits get a plain line. Every wait on a program the test starts has a time
   limit; past it the program is stopped and the check fails. With `APRSMAIL_TEST`
   set, the mailbox refuses paths outside the test folder, and the test checks that first.
+- `python3 -I tests/aprs-bridge-test.py`: the bridge for the roost's web page. It listens on
+  127.0.0.1 only, on a port the system picks, with a clock the test sets; a stand-in for d750-aprs
+  answers on a throwaway socket and records every line it gets. It checks every route and its exact
+  fields, the signature (format, key, time window, nonce once, body and path covered), the address
+  lock, the refusals of `/check` in words, the one-time id (once, 5 minutes, the first answer on a
+  repeat), the 10-minute repeat rule and `again`, the 3-part, minute and hour limits with the count
+  read back from its file after a restart, 429 at once while a send is in hand, the "may be queued"
+  and "cannot reach the engine" wordings, the cleaning of text from the air, that the passcode, the
+  key and a traceback never leave it, the listening address refusals and the bind retry, and the
+  setup script against a stand-in systemctl. Nothing reaches past loopback.
 - `python3 -I tests/output-rules-test.py`: every line the `d750` verbs print, checked against the
   project's written output rules. It runs a fixed list of verbs, with the test bed from
   `tests/test-env.sh` running first, and uses the `d750` in the project's top folder, never the one
@@ -192,6 +202,7 @@ runs:
 - `tests/d750-aprs-test.py`;
 - `tests/aprschat-test.py`;
 - `tests/aprs-mail-test.py`;
+- `tests/aprs-bridge-test.py`;
 - `station/station-test.py`;
 - `station/notify-test.py`.
 

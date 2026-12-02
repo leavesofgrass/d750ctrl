@@ -278,6 +278,24 @@ def number(word):
     return int(word) if word and word.isascii() and word.isdigit() else None
 
 
+def rx_station(raw, day, mycall):
+    """One line of a packet log, as bytes, read as a station heard on the air: (call, time, position or None),
+    or None when the line is not exactly HH:MM:SS RX CALL>...:info with a valid call other than mycall. Shared
+    with aprs-bridge, which keeps its list between reads."""
+    m = RX_LINE.fullmatch(raw.decode("utf-8", "replace").rstrip("\n"))
+    if not m:
+        return None
+    hh, mm, ss, call = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+    if hh > 23 or mm > 59 or ss > 59 or aprs.valid_call(call) != call or call == mycall:
+        return None
+    t = datetime(day.year, day.month, day.day, hh, mm, ss).timestamp()
+    try:
+        p = aprs.parse(call, m.group(5).split(",")[0], m.group(6))
+    except Exception:
+        return call, t, None
+    return call, t, ((p["lat"], p["lon"]) if "lat" in p and not p.get("third_party") else None)
+
+
 def key(entry):
     return f"{entry.get('t')}|{entry.get('call')}|{entry.get('id')}"
 
@@ -536,23 +554,16 @@ class Mailbox:
                 continue
             with f:
                 for raw in f:
-                    m = RX_LINE.fullmatch(raw.decode("utf-8", "replace").rstrip("\n"))
-                    if not m:
+                    heard = rx_station(raw, day, self.call)
+                    if not heard:
                         continue
-                    hh, mm, ss, call = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
-                    if hh > 23 or mm > 59 or ss > 59 or aprs.valid_call(call) != call or call == self.call:
-                        continue
-                    t = datetime(day.year, day.month, day.day, hh, mm, ss).timestamp()
+                    call, t, pos = heard
                     if t > now or now - t > window:
                         continue
                     st = found.setdefault(call, {"t": 0.0, "pos": None, "pos_t": 0.0})
                     st["t"] = max(st["t"], t)
-                    try:
-                        p = aprs.parse(call, m.group(5).split(",")[0], m.group(6))
-                    except Exception:
-                        continue
-                    if "lat" in p and not p.get("third_party") and t >= st["pos_t"]:
-                        st["pos"], st["pos_t"] = (p["lat"], p["lon"]), t
+                    if pos and t >= st["pos_t"]:
+                        st["pos"], st["pos_t"] = pos, t
         return found
 
     def cmd_heard(self, word="1h"):

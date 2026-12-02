@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- New: `aprs-bridge`, the station's half of APRS messages on the roost's web page. A small web
+  service, standard library only, on the station computer's home address and one port, for the
+  page's server's address only; both addresses are given with `--listen` and `--allow`, with no default.
+  Every request but `/health` is signed with HMAC-SHA256 over the method, path, time, a one-time
+  nonce and the body, so the key never travels. `/mailbox` gives the messages, the stations heard and
+  d750-aprs's state, cleaned and with listed fields only; `/check` says exactly what would go and gives
+  a one-time id; `/send` sends what that id was made for, once. At most 3 parts a send, 10 sends a
+  minute and 60 parts an hour, counted in a file; the same message within 10 minutes only with
+  `again`; one send at a time, 429 at once. It cannot touch transmit, the settings, the radio or the
+  KISS port. `aprs-bridge-setup --listen ADDRESS --allow ADDRESS` makes its key (mode 0400, never
+  shown), places the user unit `config/aprs-bridge.service.example` with the two addresses and starts
+  it, reporting only until `go`. New test
+  `tests/aprs-bridge-test.py`, run by the workflow. The bridge builds the mailbox's `Mailbox`.
+- Changed in aprs-bridge, after the safety review: a refused repeat says `repeat`, `first_at` and
+  `first_ok`; `/mailbox` asks the engine's state once and says "The engine does not answer." apart from
+  "Cannot reach the engine."; a send takes no read lock and is handed to the engine within 3 seconds or
+  not sent; the stations heard are kept between reads; `aprs-bridge-setup newkey go` makes a new key and
+  keeps the old file; a refused character is named. In aprs-mail.py, the reading of one packet-log line
+  moved into `rx_station()`, shared with the bridge; the mailbox does the same as before.
+
 - Fixed: d750-aprs's clients said the engine was not running when it was. In a one-command SSH
   session there is no `XDG_RUNTIME_DIR`, so aprs-mail, aprschat and the d750-aprs client commands
   looked for the socket in `~/.cache`. One function now works out the runtime folder for every

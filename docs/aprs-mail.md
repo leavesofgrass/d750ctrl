@@ -213,7 +213,9 @@ It then sends one `send` line with the previewed text and says d750-aprs's reply
 as 12." When d750-aprs was reached but did not answer, it says "No answer from the engine. It may
 be queued. Type sent before sending again."
 
-The lock covers this mailbox only. `aprschat` and `d750-aprs send` send without a preview.
+The lock covers this mailbox only. `aprschat` and `d750-aprs send` send without a preview. The rule
+that sending needs a terminal is the mailbox's own: [aprs-bridge](aprs-bridge.md), the way the roost's
+web page sends, has no terminal and its own two steps instead, a check and a one-time id.
 
 ## One-shot commands, for scripts
 

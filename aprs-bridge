@@ -1,0 +1,4 @@
+#!/bin/sh
+# aprs-bridge: the roost's way to APRS messages, through d750-aprs. aprs-bridge --help for the words.
+here=$(dirname "$(readlink -f "$0")")
+exec python3 -I "$here/aprs-bridge.py" "$@"

@@ -1,0 +1,196 @@
+#!/bin/sh
+# aprs-bridge-setup: sets up aprs-bridge for this user, with no root.
+#   aprs-bridge-setup --listen ADDRESS --allow ADDRESS
+#       reports what is there and what go would do; changes nothing. --listen is the station computer's home
+#       address, the one the bridge listens on; --allow is the page's server's address, the one requests may
+#       come from. Each is checked with the bridge's own listen rule before anything is placed.
+#   aprs-bridge-setup --listen ADDRESS --allow ADDRESS go
+#       makes the key file if there is none (mode 0400, never shown), places the user unit with the two
+#       addresses in it, and starts the service. Safe to run twice: it never replaces a key or a unit that is
+#       already there. With a unit in place, neither address is needed.
+#   aprs-bridge-setup newkey      reports what a new key would do; changes nothing.
+#   aprs-bridge-setup newkey go   keeps the old key file beside it under a new name (never deletes it), makes
+#                                 a new key, mode 0400, and restarts the bridge. The page's copy must then
+#                                 be placed again; sending from the page fails between the two steps.
+# Starting the bridge lets the roost's page ask d750-aprs to send a message, so it is the owner's step.
+set -u
+here=$(dirname "$(readlink -f "$0")")
+key="$HOME/.config/d750ctrl/aprs-bridge.key"
+unitdir="$HOME/.config/systemd/user"
+unit="$unitdir/aprs-bridge.service"
+example="$here/config/aprs-bridge.service.example"
+
+usage() {
+    echo "Usage: aprs-bridge-setup --listen ADDRESS --allow ADDRESS [go], or aprs-bridge-setup newkey [go]."
+    echo "Without go it only reports."
+    exit 2
+}
+
+newkey=no
+go=no
+listen=""
+allow=""
+if [ "$#" -ge 1 ] && [ "$1" = newkey ]; then
+    newkey=yes
+    shift
+fi
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --listen|--allow)
+            [ "$#" -ge 2 ] && [ -n "$2" ] || usage
+            if [ "$1" = --listen ]; then listen=$2; else allow=$2; fi
+            shift 2
+            ;;
+        go)
+            [ "$#" -eq 1 ] || usage
+            go=yes
+            shift
+            ;;
+        *)
+            usage
+            ;;
+    esac
+done
+if [ "$newkey" = yes ] && { [ -n "$listen" ] || [ -n "$allow" ]; }; then
+    usage
+fi
+if [ "$(id -u)" -eq 0 ]; then
+    echo "Fail: run this as the station's own user, not as root."
+    exit 1
+fi
+if [ ! -f "$here/aprs-bridge.py" ] || [ ! -f "$example" ]; then
+    echo "Fail: aprs-bridge.py or its unit example is not beside this script, in $here."
+    exit 1
+fi
+
+make_key() {
+    python3 -I -c 'import os, secrets, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+os.write(fd, secrets.token_hex(32).encode() + b"\n")
+os.close(fd)' "$1"
+}
+
+# The bridge's own rule for an address: one address, never every address, never the tailnet's.
+address_refusal() {
+    python3 -I -c 'import importlib.util, sys
+spec = importlib.util.spec_from_file_location("aprsbridge", sys.argv[1])
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+print(bridge.listen_refusal(sys.argv[2]) or "")' "$here/aprs-bridge.py" "$1"
+}
+
+if [ "$newkey" = yes ]; then
+    if [ ! -e "$key" ]; then
+        echo "Key: none yet, so there is nothing to replace. Run aprs-bridge-setup with go first."
+        exit 1
+    fi
+    old="$key.old-$(date +%Y%m%d-%H%M%S)"
+    if [ "$go" = no ]; then
+        echo "Key: in place. newkey go keeps it as $old and makes a new one, mode 0400, never shown."
+        echo "Then it restarts the bridge. Sending from the page fails until the page's copy is placed again."
+        echo "Nothing changed."
+        exit 0
+    fi
+    if [ -e "$old" ]; then
+        echo "Fail: $old is there already. Wait a second and run this again."
+        exit 1
+    fi
+    umask 077
+    mv "$key" "$old" || { echo "Fail: the old key could not be kept as $old. Nothing changed."; exit 1; }
+    if ! make_key "$key"; then
+        mv "$old" "$key"
+        echo "Fail: the new key could not be made. The old key is back in place."
+        exit 1
+    fi
+    echo "Key: new, at $key, mode 0400. It is not shown. The old one is kept as $old."
+    if systemctl --user restart aprs-bridge.service; then
+        echo "Service: restarted with the new key."
+    else
+        echo "Fail: the bridge did not restart. See: journalctl --user -u aprs-bridge"
+    fi
+    echo "Now place the page's copy again, with the server's script. Until then sending from the page fails."
+    exit 0
+fi
+
+# The addresses: needed only while no unit is in place, and checked before anything is placed.
+if [ ! -e "$unit" ]; then
+    if [ -z "$listen" ] || [ -z "$allow" ]; then
+        [ -z "$listen" ] && echo "Missing: --listen ADDRESS, the station computer's home address to listen on."
+        [ -z "$allow" ] && echo "Missing: --allow ADDRESS, the page's server's address, the one requests may come from."
+        echo "Type: aprs-bridge-setup --listen ADDRESS --allow ADDRESS"
+        echo "Then the same with go at the end. Nothing changed."
+        exit 2
+    fi
+fi
+for pair in "--listen $listen" "--allow $allow"; do
+    word=${pair%% *}
+    value=${pair#* }
+    [ -n "$value" ] || continue
+    why=$(address_refusal "$value") || why="Refused: the address could not be checked."
+    if [ -n "$why" ]; then
+        echo "$why Given: $word $value. Nothing changed."
+        exit 2
+    fi
+done
+rendered=""
+if [ -n "$listen" ] && [ -n "$allow" ]; then
+    rendered=$(sed -e "s|@HERE@|$here|g" -e "s|@LISTEN@|$listen|g" -e "s|@ALLOW@|$allow|g" "$example")
+fi
+
+# The key: 64 hex characters, made by Python's secrets module, written once, never printed.
+if [ -e "$key" ]; then
+    mode=$(stat -c %a "$key")
+    if [ "$mode" = 400 ]; then
+        echo "Key: in place, mode 0400. Not changed."
+    elif [ "$go" = yes ]; then
+        chmod 0400 "$key" && echo "Key: in place; its mode was $mode, now 0400."
+    else
+        echo "Key: in place, but mode $mode; go sets it to 0400."
+    fi
+elif [ "$go" = yes ]; then
+    umask 077
+    mkdir -p "$(dirname "$key")"
+    if make_key "$key"; then
+        echo "Key: made at $key, mode 0400. It is not shown."
+    else
+        echo "Fail: the key could not be made at $key."
+        exit 1
+    fi
+else
+    echo "Key: none yet; go makes one at $key, mode 0400, and never shows it."
+fi
+
+# The unit: placed once and never replaced. Given addresses that would make a different unit, it says so,
+# and nothing is started.
+if [ -e "$unit" ]; then
+    if [ -z "$rendered" ]; then
+        echo "Unit: in place. Not changed."
+    elif [ "$(cat "$unit")" = "$rendered" ]; then
+        echo "Unit: in place, the same as these addresses make. Not changed."
+    else
+        echo "Unit: $unit is there but differs from what these addresses make. Not changed, and nothing started."
+        echo "Compare it with $example, then run this again."
+        exit 1
+    fi
+elif [ "$go" = yes ]; then
+    mkdir -p "$unitdir"
+    printf '%s\n' "$rendered" > "$unit"
+    echo "Unit: placed at $unit, listening on $listen, for $allow only."
+else
+    echo "Unit: none yet; go places $unit, listening on $listen, for $allow only."
+fi
+
+if [ "$go" = no ]; then
+    state=$(systemctl --user is-active aprs-bridge.service 2>/dev/null)
+    echo "Service: ${state:-unknown}."
+    if [ -n "$listen" ]; then
+        echo "Nothing changed. To set up and start the bridge, run the same with go at the end."
+    else
+        echo "Nothing changed. To start the bridge, run: aprs-bridge-setup go"
+    fi
+    exit 0
+fi
+systemctl --user daemon-reload || { echo "Fail: systemctl --user daemon-reload did not work."; exit 1; }
+systemctl --user enable --now aprs-bridge.service || { echo "Fail: the service did not start. See: journalctl --user -u aprs-bridge"; exit 1; }
+state=$(systemctl --user is-active aprs-bridge.service 2>/dev/null)
+echo "Service: ${state:-unknown}. Its log: journalctl --user -u aprs-bridge"
