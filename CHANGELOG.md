@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fixed: d750-aprs's clients said the engine was not running when it was. In a one-command SSH
+  session there is no `XDG_RUNTIME_DIR`, so aprs-mail, aprschat and the d750-aprs client commands
+  looked for the socket in `~/.cache`. One function now works out the runtime folder for every
+  program: `XDG_RUNTIME_DIR` when set, else `/run/user/UID` when it exists and is yours, else
+  `~/.cache`. A client that cannot connect no longer says the engine is stopped: it says "Cannot
+  reach the engine.", the socket it looked at, and "Check: systemctl --user status d750-aprs". The
+  mailbox's opening, its status and its refusal to send say the same.
+
 - Changed in d750-aprs: an acknowledgement goes out only for a message to this exact call, SSID
   included, to a sender with a valid call, with the new `auto_ack` on, at most 10 an hour to one
   sender and 120 in all. A message that came by APRS-IS is acknowledged by APRS-IS only; with the

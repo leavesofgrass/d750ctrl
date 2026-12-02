@@ -1188,11 +1188,69 @@ def socket_off_save_fails():
     aprs.set_conf = real_set
 
 
+def runtime_folder():
+    """A one-command SSH session has no XDG_RUNTIME_DIR. The clients then look in /run/user/UID when it is the
+    user's own folder, as the daemon under systemd does, and say where they looked when nothing answers. A
+    made-up folder stands in for /run/user through D750_APRS_RUN_USER; the real /run is never touched."""
+    import subprocess
+    folder = tempfile.mkdtemp(prefix="d750-aprs-test-run-")
+    folders.append(folder)
+    run, empty = os.path.join(folder, "run"), os.path.join(folder, "empty")
+    mine = os.path.join(run, str(os.getuid()))
+    os.makedirs(mine)
+    os.makedirs(empty)
+    home = os.path.join(folder, "home")
+    os.makedirs(home)
+    check("XDG_RUNTIME_DIR wins when set", aprs.runtime_dir({"XDG_RUNTIME_DIR": "/x", "D750_APRS_RUN_USER": run}), "/x")
+    check("without it: the user's own run folder", aprs.runtime_dir({"D750_APRS_RUN_USER": run}), mine)
+    check("without that folder: the cache folder, as before", aprs.runtime_dir({"D750_APRS_RUN_USER": empty}),
+          os.path.expanduser("~/.cache"))
+    if os.getuid() == 0:
+        other = os.path.join(folder, "other")
+        os.makedirs(os.path.join(other, "0"))
+        os.chown(os.path.join(other, "0"), 4242, -1)
+        check("a run folder that belongs to someone else is not used", aprs.runtime_dir({"D750_APRS_RUN_USER": other}),
+              os.path.expanduser("~/.cache"))
+    path = os.path.join(mine, "d750-aprs.sock")
+    got = []
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(path)
+    srv.listen(4)
+
+    def serve():
+        while True:
+            c, _ = srv.accept()
+            with c:
+                got.append(c.makefile().readline().strip())
+                c.sendall(b"Found in the run folder.\n")
+
+    threading.Thread(target=serve, daemon=True).start()
+    bare = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+
+    def client(args, run_user):
+        try:
+            r = subprocess.run([sys.executable, "-I", os.path.join(TOP, "d750-aprs.py")] + args, capture_output=True,
+                               text=True, timeout=30, env=dict(bare, HOME=home, D750_APRS_RUN_USER=run_user))
+            return r.returncode, r.stdout
+        except subprocess.TimeoutExpired:
+            check(f"d750-aprs {' '.join(args)} ended by itself", False, True)
+            return None, ""
+
+    check("status with no XDG_RUNTIME_DIR finds the engine in the run folder", client(["status"], run), (0, "Found in the run folder.\n"))
+    code, out = client(["transmit", "off"], run)
+    check("so does transmit off", "transmit off" in got, True)
+    code, out = client(["status"], empty)
+    cache = os.path.join(home, ".cache", "d750-aprs.sock")
+    check("with no socket anywhere: where it looked and what to check, never that it is stopped", (code, out.splitlines()),
+          (1, ["Cannot reach the engine.", f"Looked at the socket: {cache}.", "Check: systemctl --user status d750-aprs"]))
+    srv.close()
+
+
 for g in (exact_address_ack, valid_sender, ack_caps, internet_only_ack, auto_ack_off, ack_must_match, transmit_off_refused,
           switches_saved, first_minute, clock_plausible, expiry, parts_together, message_cap, bad_outbox, second_daemon,
           save_before_send, tnc_rule, rf_then_is_gap, destinations, raw_log_clean, state_command, pushes_and_seen,
           cli_off_first, is_copies_held, own_transmit_checks, save_fail_not_queued, timers_go_on, transmit_off_expires,
-          outbox_entries_checked, socket_off_save_fails):
+          outbox_entries_checked, socket_off_save_fails, runtime_folder):
     group(g)
 import shutil
 for folder in folders:

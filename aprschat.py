@@ -44,7 +44,7 @@ HELP = [
 # ---------------------------------------------------------------- talking to d750-aprs
 
 def ask(line, timeout=5):
-    """One line to d750-aprs's control socket, its answer back; None when it is not running."""
+    """One line to d750-aprs's control socket, its answer back; None when it cannot be reached."""
     try:
         s = socket.socket(socket.AF_UNIX)
         s.settimeout(timeout)
@@ -199,13 +199,19 @@ valid_call = aprs.valid_call      # one rule for the engine, the chat and the ma
 def send(call, text):
     """Hand a message to d750-aprs; its answer, or why it could not be sent."""
     reply = ask(f"send {call} {text}")
-    return reply if reply is not None else "Not sent: d750-aprs is not running. Start it with: systemctl --user start d750-aprs"
+    return reply if reply is not None else f"Not sent: cannot reach the engine at {SOCK}. {aprs.CHECK_ENGINE}"
+
+
+def unreachable():
+    """The status words when the socket cannot be reached: where it looked, and what to check. It does not
+    say the engine is stopped, which it cannot know."""
+    return f"Cannot reach the engine at {SOCK}. {aprs.CHECK_ENGINE}"
 
 
 def daemon_words():
     status = ask("status")
     if status is None:
-        return "d750-aprs is not running"
+        return "Cannot reach the engine"
     return "Transmit on" if "transmitting on" in status else "Transmit off, messages wait"
 
 
@@ -264,7 +270,7 @@ def line_mode(call):
                     calls = sorted(hist.conv, key=hist.last_time, reverse=True)
                     out(f"{len(calls)} conversations" + (": " + ", ".join(calls) if calls else "."))
                 elif word == "status":
-                    out(ask("status") or "d750-aprs is not running.")
+                    out(ask("status") or unreachable())
                 else:
                     out("Commands: /to CALL, /list, /status, /quit. Anything else is sent to " + (call or "the station you choose") + ".")
                 continue
@@ -445,7 +451,7 @@ class Screen:
         elif word == "next":
             self.next_unread()
         elif word == "status":
-            self.note(ask("status") or "d750-aprs is not running.")
+            self.note(ask("status") or unreachable())
         else:
             for line in HELP:
                 self.note(line)

@@ -130,6 +130,54 @@ check("line mode sends", sent[-1], ("W7ABC-7", "line mode test"))
 check("line mode says it was queued", "to W7ABC-7: line mode test. Queued as" in out, True)
 check("line mode says the acknowledgement", "W7ABC-7 acknowledged: line mode test" in out, True)
 
+# A one-command SSH session has no XDG_RUNTIME_DIR: the chat finds the engine in the user's /run/user folder.
+# A made-up folder stands in for /run/user; the real /run is never touched.
+RUN = os.path.join(tmp, "run")
+os.makedirs(os.path.join(RUN, str(os.getuid())))
+RUN_SOCK = os.path.join(RUN, str(os.getuid()), "d750-aprs.sock")
+run_lines = []
+
+
+def run_daemon():
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(RUN_SOCK)
+    srv.listen(4)
+    while True:
+        c, _ = srv.accept()
+        run_lines.append(c.makefile().readline().strip())
+        c.sendall(b"N0CALL-2: TNC connected, transmitting on, found in the run folder.\n")
+        c.close()
+
+
+threading.Thread(target=run_daemon, daemon=True).start()
+time.sleep(0.2)
+
+
+def line_run(env, name):
+    """aprschat --line with /status then /quit; its output, or a Fail when it does not end by itself in 15 s."""
+    q = subprocess.Popen([sys.executable, "-I", os.path.join(TOP, "aprschat.py"), "--line"], env=env,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        return q.communicate("/status\n/quit\n", timeout=15)[0]
+    except subprocess.TimeoutExpired:
+        q.kill()
+        q.communicate()
+        check(f"aprschat ended by itself: {name}", False, True)
+        return ""
+
+
+bare = {k: v for k, v in env.items() if k not in ("XDG_RUNTIME_DIR", "APRSCHAT_SOCK")}
+out = line_run(dict(bare, D750_APRS_RUN_USER=RUN), "the run folder")
+check("no XDG_RUNTIME_DIR: the chat finds the engine in the run folder", ("found in the run folder" in out, "status" in run_lines),
+      (True, True))
+EMPTY_RUN = os.path.join(tmp, "empty-run")
+os.makedirs(EMPTY_RUN)
+out = line_run(dict(bare, D750_APRS_RUN_USER=EMPTY_RUN), "no socket")
+cache_sock = os.path.join(tmp, ".cache", "d750-aprs.sock")
+check("no socket anywhere: it says where it looked and what to check, not that the engine is stopped",
+      (f"Cannot reach the engine at {cache_sock}. Check: systemctl --user status d750-aprs" in out, "not running" in out),
+      (True, False))
+
 # The screen, in a pseudo terminal: F2 and a call sign, a typed line, Enter, F10.
 pid, fd = pty.fork()
 if pid == 0:

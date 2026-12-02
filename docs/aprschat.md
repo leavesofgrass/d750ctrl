@@ -157,10 +157,12 @@ files; the tests use them. See the [settings page](settings.md).
 
 ## When something goes wrong
 
-- **You see:** "Not sent: d750-aprs is not running. Start it with: systemctl --user start
+- **You see:** "Not sent: cannot reach the engine at PATH. Check: systemctl --user status
   d750-aprs".
-  - **Why:** the daemon is not running, so there is nothing to hand the message to.
-  - **What to do:** start it. See [d750-aprs](aprs.md).
+  - **Why:** nothing answered on the socket at PATH: the daemon is stopped, or it listens in another
+    runtime folder.
+  - **What to do:** run `systemctl --user status d750-aprs`, and start it if it is stopped. See
+    [d750-aprs](aprs.md).
 
 - **You see:** a message stays at "Waiting to go out".
   - **Why:** transmit is off in d750-aprs, or the TNC is not connected.

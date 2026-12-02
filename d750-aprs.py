@@ -41,7 +41,35 @@ CONF = os.path.expanduser("~/.config/d750ctrl/aprs.conf")
 STATE = os.path.expanduser("~/.local/state/d750ctrl/aprs.json")
 LOGDIR = os.path.expanduser("~/.local/share/d750ctrl/log")
 MESSAGES = os.path.join(LOGDIR, "messages.jsonl")   # every APRS message to or from us, one JSON event a line
-SOCK = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or os.path.expanduser("~/.cache"), "d750-aprs.sock")
+RUN_USER = "/run/user"    # where the login manager keeps each user's runtime folder; D750_APRS_RUN_USER moves it for tests
+
+
+def runtime_dir(env=None):
+    """The runtime folder, the same for the daemon and every client: XDG_RUNTIME_DIR when it is set; else
+    /run/user/UID when that folder exists and belongs to this user (a one-command SSH session has no
+    XDG_RUNTIME_DIR, yet the daemon under systemd listens there); else ~/.cache, as before."""
+    env = os.environ if env is None else env
+    if env.get("XDG_RUNTIME_DIR"):
+        return env["XDG_RUNTIME_DIR"]
+    uid = os.getuid()
+    folder = os.path.join(env.get("D750_APRS_RUN_USER") or RUN_USER, str(uid))
+    try:
+        st = os.stat(folder)
+        if os.path.isdir(folder) and st.st_uid == uid:
+            return folder
+    except OSError:
+        pass
+    return os.path.expanduser("~/.cache")
+
+
+SOCK = os.path.join(runtime_dir(), "d750-aprs.sock")
+CHECK_ENGINE = "Check: systemctl --user status d750-aprs"
+
+
+def unreachable_lines(path):
+    """What a client says when the socket cannot be reached: not that the engine is stopped, which it cannot
+    know, but where it looked and what to check. Each line keeps the line rules."""
+    return ["Cannot reach the engine.", f"Looked at the socket: {path}.", CHECK_ENGINE]
 VERSION = "0.2.0-alpha.1"
 BEACON_WAIT = 60          # seconds to watch APRS-IS for our beacon after it goes out on the air
 DIGI_PER_MINUTE = 20      # the digipeater repeats at most this many packets a minute
@@ -2136,7 +2164,7 @@ def control(line):
         try:
             s.connect(SOCK)
         except OSError:
-            print("The d750-aprs daemon is not running. Start it: systemctl --user start d750-aprs")
+            print("\n".join(unreachable_lines(SOCK)))
             return 1
         try:
             s.sendall((line + "\n").encode())

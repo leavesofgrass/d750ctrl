@@ -178,7 +178,9 @@ The opening says "Reading only." and, on the next line, why. Reading, listing, `
 
 - **Sending needs a terminal.** The mailbox was started without one, for example over SSH without
   `-t`. Start it again with `ssh -t`, as under Start it.
-- **The engine is not running.** d750-aprs is stopped. Start its service; see [d750-aprs](aprs.md).
+- **Cannot reach the engine.** Nothing answered on d750-aprs's control socket. The next lines say
+  which socket it looked at, and "Check: systemctl --user status d750-aprs". See When something
+  goes wrong.
 - **Transmit is off.** d750-aprs is running with transmit off. Turn it on with
   `d750-aprs transmit on` when you mean the station to transmit.
 - **The engine needs an update.** d750-aprs is older than the mailbox and has no `state` command,
@@ -191,7 +193,8 @@ Whichever way you send (5, 6, or the one-line `send` and `reply`), the same chec
 - Sending needs a terminal on both input and output. Piped input, or a file, never sends.
 - Before any question is asked, and again before the preview, it refuses with a plain line:
   - "Not sent: sending needs a terminal.";
-  - "Not sent: the engine is not running." when the control socket cannot be reached;
+  - "Not sent: cannot reach the engine." when the control socket cannot be reached, then the
+    socket it looked at and what to check;
   - "Sending waits for the engine update. Reading works." when `state` is missing, cannot be read,
     or has a capability this mailbox does not know;
   - "Not sent: transmit is off." Nothing is queued for later.
@@ -245,6 +248,11 @@ so two sessions at once merge. The variables `APRSMAIL_SOCK`, `APRSMAIL_LOGDIR`,
 - **You see:** "Reading only." then "The engine needs an update."
   - **Why:** d750-aprs is older than the mailbox and has no `state` command, or it did not answer.
   - **What to do:** update d750-aprs and restart its service.
+
+- **You see:** "Cannot reach the engine." with "Looked at the socket: PATH."
+  - **Why:** nothing answered there: d750-aprs is stopped, or it listens in another runtime folder.
+  - **What to do:** check two things: that `systemctl --user status d750-aprs` says active, and that
+    PATH is its socket, normally `/run/user/UID/d750-aprs.sock`.
 
 - **You see:** "No answer from the engine. It may be queued."
   - **Why:** d750-aprs took the line but did not answer in 5 seconds.

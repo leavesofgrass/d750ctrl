@@ -143,8 +143,8 @@ Running `d750-aprs` with no arguments, or with anything it does not know, prints
   sends nothing. [aprs-mail](aprs-mail.md) reads it before it lets you send.
 - Only one daemon runs at a time. A second one says "Another d750-aprs daemon holds the lock. This
   one stops." and exits 1, before it opens any port or socket.
-  If the daemon is not running, the value is still saved, and the command says "The d750-aprs daemon
-  is not running" and how to start it.
+  If the command cannot reach the daemon, the value is still saved, and the command says "Cannot
+  reach the engine.", the socket it looked at, and "Check: systemctl --user status d750-aprs".
 - `beacon` sends the home beacon now. It needs `lat` and `lon`, and it needs transmit on.
 - `last N TEXT`: N is the first argument when it is a number. Any other words are the text to find,
   without regard to case.
@@ -388,8 +388,11 @@ can transmit. If the service already runs, it keeps running as it is. To turn AP
 The commands `systemctl --user status d750-aprs` and `systemctl --user restart d750-aprs` check it
 and restart it, and `journalctl --user -u d750-aprs` shows its output.
 
-The daemon takes control commands on a Unix socket named `d750-aprs.sock` in your runtime folder
-(`XDG_RUNTIME_DIR`, or `~/.cache` if it is not set), readable by you only.
+The daemon takes control commands on a Unix socket named `d750-aprs.sock` in your runtime folder,
+readable by you only. The daemon and every client work the folder out the same way:
+`XDG_RUNTIME_DIR` when it is set; otherwise `/run/user/UID` when that folder exists and is yours;
+otherwise `~/.cache`. A one-command SSH session, such as `ssh -t STATION aprs-mail`, has no
+`XDG_RUNTIME_DIR`, so the clients find the daemon's socket in `/run/user/UID`.
 
 ## Settings
 
@@ -442,9 +445,13 @@ daemon rewrites the file so that only you can read it.
   - **Why:** the passcode is wrong for the call in `call`.
   - **What to do:** check `aprsis_pass`. The daemon tries again every 30 minutes.
 
-- **You see:** "The d750-aprs daemon is not running."
-  - **Why:** the service is stopped.
-  - **What to do:** `systemctl --user start d750-aprs`.
+- **You see:** "Cannot reach the engine." then "Looked at the socket: PATH." and "Check: systemctl
+  --user status d750-aprs".
+  - **Why:** nothing answered on that socket. Either the service is stopped, or the command looked in
+    another runtime folder than the one the daemon uses.
+  - **What to do:** run `systemctl --user status d750-aprs`. If it is stopped, start it with
+    `systemctl --user start d750-aprs`. If it is running, compare its socket, normally
+    `/run/user/UID/d750-aprs.sock`, with the path the command looked at.
 
 - **You see:** "Cannot share KISS on 127.0.0.1:8001".
   - **Why:** another program is using that port.

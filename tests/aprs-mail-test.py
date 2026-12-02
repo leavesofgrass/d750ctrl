@@ -123,9 +123,9 @@ def serve(c):
         c.sendall(((eng.get(word) or "Unknown command.") + "\n").encode())
 
 
-def engine():
+def engine(path=SOCK):
     srv = real_socket(socket.AF_UNIX)
-    srv.bind(SOCK)
+    srv.bind(path)
     srv.listen(8)
     while True:
         c, _ = srv.accept()
@@ -133,6 +133,11 @@ def engine():
 
 
 threading.Thread(target=engine, daemon=True).start()
+# A second door to the same stand-in, where a one-command SSH session must find it: the user's run folder. A
+# made-up folder stands in for /run/user through D750_APRS_RUN_USER; the real /run is never touched.
+RUN = os.path.join(tmp, "run")
+os.makedirs(os.path.join(RUN, str(os.getuid())))
+threading.Thread(target=engine, args=(os.path.join(RUN, str(os.getuid()), "d750-aprs.sock"),), daemon=True).start()
 time.sleep(0.2)
 
 # ---------------------------------------------------------------- saved files
@@ -259,12 +264,16 @@ check("the opening with no message at all", out.lines()[:4], ["APRS mail for W7T
 for name, setup, why in (
         ("an unknown capability", lambda: eng.__setitem__("state", state(capability=99)), "The engine needs an update."),
         ("transmit off", lambda: eng.__setitem__("state", state(transmit=False)), "Transmit is off."),
-        ("the engine down", lambda: os.environ.__setitem__("APRSMAIL_SOCK", os.path.join(tmp, "none.sock")),
-         "The engine is not running.")):
+        ("the engine out of reach", lambda: os.environ.__setitem__("APRSMAIL_SOCK", os.path.join(tmp, "none.sock")),
+         "Cannot reach the engine.")):
     setup()
     b, out = box(tty=True)
     b.opening()
     check(f"the opening says reading only and why: {name}", out.lines()[2:4], ["Reading only.", why])
+    if why.startswith("Cannot"):
+        check("out of reach: where it looked, and what to check, never that it is stopped", out.lines()[4:6],
+              [f"Looked at the socket: {lines.clean(os.path.join(tmp, 'none.sock'), 200)}.",
+               "Check: systemctl --user status d750-aprs"])
     os.environ["APRSMAIL_SOCK"] = SOCK
     eng["state"] = state()
 b, out = box(tty=False)
@@ -517,8 +526,8 @@ b.send("W7XYZ", "  hi   there  ")
 check("the text sent is exactly the preview's, spaces and all", (sends()[-1], out.lines()[3]), ("send W7XYZ hi   there", "hi   there"))
 
 checks = [
-    ("engine down", lambda: os.environ.__setitem__("APRSMAIL_SOCK", os.path.join(tmp, "none.sock")),
-     "Not sent: the engine is not running."),
+    ("engine out of reach", lambda: os.environ.__setitem__("APRSMAIL_SOCK", os.path.join(tmp, "none.sock")),
+     "Not sent: cannot reach the engine."),
     ("transmit off", lambda: eng.__setitem__("state", state(transmit=False)), "Not sent: transmit is off."),
     ("state unknown", lambda: eng.__setitem__("state", state(capability=2)), "Sending waits for the engine update. Reading works."),
     ("state not JSON", lambda: eng.__setitem__("state", "Unknown command."), "Sending waits for the engine update. Reading works."),
@@ -529,7 +538,10 @@ for name, setup, words in checks:
     b, out = box([], tty=True)
     b.inp.flush = lambda: b.inp.items.append("yes")
     b.send("W7XYZ", "hi")
-    check(f"refused: {name}", out.lines(), [words])
+    check(f"refused: {name}", out.lines()[:1], [words])
+    check(f"refused: {name}: only the reason, or where it looked and what to check", out.lines()[1:],
+          ["Looked at the socket: " + lines.clean(os.path.join(tmp, "none.sock"), 200) + ".",
+           "Check: systemctl --user status d750-aprs"] if words.startswith("Not sent: cannot") else [])
     os.environ["APRSMAIL_SOCK"] = SOCK
     eng["state"], eng["silent"] = state(), set()
 check("no send when refused", len(sends()), 2)
@@ -604,8 +616,8 @@ shown, sent = guided(["5", "W7XYZ", "hi", "yes"], tty=False)
 check("guided without a terminal: refused as the one-line send is, nothing asked",
       (shown[0], "To which call sign?" in shown, sent), ("Not sent: sending needs a terminal.", False, []))
 for name, setup, words in (
-        ("engine down", lambda: os.environ.__setitem__("APRSMAIL_SOCK", os.path.join(tmp, "none.sock")),
-         "Not sent: the engine is not running."),
+        ("engine out of reach", lambda: os.environ.__setitem__("APRSMAIL_SOCK", os.path.join(tmp, "none.sock")),
+         "Not sent: cannot reach the engine."),
         ("transmit off", lambda: eng.__setitem__("state", state(transmit=False)), "Not sent: transmit is off."),
         ("state unknown", lambda: eng.__setitem__("state", state(capability=2)), "Sending waits for the engine update. Reading works.")):
     setup()
@@ -698,6 +710,32 @@ except subprocess.TimeoutExpired:
 check("piped program: refused, nothing sent", ("Not sent: sending needs a terminal." in piped, sends()),
       (True, ["send W7XYZ hi"]))
 said.extend(x for x in piped.split("\n") if x)
+
+# No XDG_RUNTIME_DIR, as in a one-command SSH session: the mailbox finds the engine in the user's run folder.
+bare = {k: v for k, v in env.items() if k not in ("XDG_RUNTIME_DIR", "APRSMAIL_SOCK", "APRSCHAT_SOCK")}
+
+
+def one_shot_run(args, extra, name):
+    try:
+        r = subprocess.run([sys.executable, "-I", os.path.join(TOP, "aprs-mail.py")] + args, env=dict(bare, **extra),
+                           capture_output=True, text=True, timeout=30)
+        return r.returncode, r.stdout.splitlines()
+    except subprocess.TimeoutExpired:
+        check(f"aprs-mail {' '.join(args)} ended by itself: {name}", False, True)
+        return None, []
+
+
+code, shown = one_shot_run(["status"], {"D750_APRS_RUN_USER": RUN}, "the run folder")
+check("no XDG_RUNTIME_DIR: status finds the engine in the run folder", (code, shown[:2]), (0, ["Engine running.", "Transmit on."]))
+said.extend(shown)
+EMPTY_RUN = os.path.join(tmp, "empty-run")
+os.makedirs(EMPTY_RUN)
+code, shown = one_shot_run(["status"], {"D750_APRS_RUN_USER": EMPTY_RUN}, "no socket")
+check("no socket anywhere: where it looked and what to check, never that it is stopped", (code, shown[:3]),
+      (1, ["Cannot reach the engine.", f"Looked at the socket: {lines.clean(os.path.join(tmp, '.cache', 'd750-aprs.sock'), 200)}.",
+           "Check: systemctl --user status d750-aprs"]))
+check("and nothing it printed says not running", any("not running" in x for x in shown), False)
+said.extend(shown)
 
 got.clear()
 pid, fd = pty.fork()

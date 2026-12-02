@@ -248,7 +248,8 @@ For the tools:
   the read marks. `APRSMAIL_TEST`, set to a folder, makes aprs-mail refuse to run unless every one
   of those paths is in that folder. They exist for the tests.
 - `XDG_RUNTIME_DIR`: where d750-aprs puts its control socket, `d750-aprs.sock`. If it is not set,
-  `~/.cache` is used.
+  `/run/user/UID` is used when that folder exists and is yours, else `~/.cache`.
+  `D750_APRS_RUN_USER` moves `/run/user` for the tests.
 - `ESCDELAY`: how long curses waits after the Escape key. The rig screen sets it to 100 and aprschat
   to 50 unless you set it.
 - `TMPDIR`: where `d750 level` and the tests make temporary files. Default: `/tmp`.

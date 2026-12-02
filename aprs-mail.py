@@ -64,9 +64,10 @@ CANCEL_SEND = "Cancelled. Nothing was sent."
 NO_NUMBER = "No such message number. Type 2 to list them."
 NONE_YET = "No messages to read yet."
 # Why the opening says Reading only, from the line the send would refuse with.
+NOT_REACHED = "Not sent: cannot reach the engine."     # the socket did not answer; that says not that it is stopped
 REASONS = {
     "Not sent: sending needs a terminal.": "Sending needs a terminal.",
-    "Not sent: the engine is not running.": "The engine is not running.",
+    NOT_REACHED: "Cannot reach the engine.",
     "Not sent: transmit is off.": "Transmit is off.",
     "Sending waits for the engine update. Reading works.": "The engine needs an update.",
 }
@@ -103,7 +104,8 @@ HELP = [
     "Terminal: sending needs one, ssh -t.",
     "Reading only: sending is off for now.",
     "The reason is on the line after it.",
-    "Engine not running: start d750-aprs.",
+    "Cannot reach the engine: it says where.",
+    "Check: systemctl --user status d750-aprs",
     "Transmit is off: d750-aprs transmit on.",
     "Engine update: update d750-aprs.",
     "Reading works in every one of these.",
@@ -143,7 +145,8 @@ def test_guard(p):
 # ---------------------------------------------------------------- the engine's socket
 
 class NoConnect(Exception):
-    """The socket could not be reached: the engine is not running. Nothing was sent."""
+    """The socket could not be reached. Nothing was sent. It does not show that the engine is stopped: the
+    socket may be elsewhere, so the words say where it looked."""
 
 
 class NoAnswer(Exception):
@@ -581,12 +584,25 @@ class Mailbox:
         return 0
 
     # -- the engine
+    def unreachable(self):
+        """Where it looked and what to check, from d750-aprs's own words, the path made safe for a line."""
+        return aprs.unreachable_lines(lines.clean(self.p["sock"], 200))
+
+    def refuse(self, why):
+        """A refusal line; when the engine could not be reached, where it looked and what to check too."""
+        self.write(why)
+        if why == NOT_REACHED:
+            for line in self.unreachable()[1:]:
+                self.write(line)
+        self.flush()
+
     def cmd_status(self):
         zone = lines.clean(time.strftime("%Z", time.localtime(self.clock())), 12) or "local time"
         try:
             s = ask(self.p["sock"], "status", self.timeout)
         except NoConnect:
-            self.write("Engine not running.")
+            for line in self.unreachable():
+                self.write(line)
             self.write(f"Times are in {zone}.")
             self.flush()
             return 1
@@ -613,7 +629,7 @@ class Mailbox:
         try:
             raw = ask(self.p["sock"], "state", self.timeout)
         except NoConnect:
-            return "Not sent: the engine is not running."
+            return NOT_REACHED
         except Exception:
             return "Sending waits for the engine update. Reading works."
         try:
@@ -676,7 +692,7 @@ class Mailbox:
             return 1
         why = self.sending_state()
         if why:
-            self.say(why)
+            self.refuse(why)
             return 1
         call = self.check_call(call_word)
         if not call:
@@ -700,7 +716,7 @@ class Mailbox:
         try:
             reply = ask(self.p["sock"], f"send {call} {joined}", self.timeout)
         except NoConnect:
-            self.say("Not sent: the engine is not running.")
+            self.refuse(NOT_REACHED)
             return 1
         except NoAnswer:
             self.say("No answer from the engine. It may be queued. Type sent before sending again.")
@@ -747,7 +763,7 @@ class Mailbox:
             return self.send(call, text)           # the one-line form, as before
         why = self.send_refusal()                  # nothing is asked when it could not go
         if why:
-            self.say(why)
+            self.refuse(why)
             return 1
         if not call:
             call = self.ask_answer("To which call sign?")
@@ -776,7 +792,7 @@ class Mailbox:
         if num is None:
             why = self.send_refusal()
             if why:
-                self.say(why)
+                self.refuse(why)
                 return 1
             num = self.ask_answer("Which message number?")
             if not num:
@@ -789,7 +805,7 @@ class Mailbox:
         if not text:
             why = self.send_refusal()
             if why:
-                self.say(why)
+                self.refuse(why)
                 return 1
             text = self.ask_answer("Your message?")
             if not text:
@@ -836,6 +852,9 @@ class Mailbox:
         if why:
             self.write("Reading only.")
             self.write(REASONS.get(why, "Sending is locked."))
+            if why == NOT_REACHED:
+                for line in self.unreachable()[1:]:
+                    self.write(line)
         else:
             self.write("Sending is on.")
         self.write(HOW)
