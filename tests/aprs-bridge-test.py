@@ -826,7 +826,10 @@ HOME_NET = "10.10" + ".86."
 PRIVATE = ["rav" + "en", "mag" + "pie", HOME_NET + "211", HOME_NET + "212"]
 MINE = ["aprs-bridge.py", "aprs-bridge", "aprs-bridge-setup", "config/aprs-bridge.service.example",
         "docs/aprs-bridge.md", "tests/aprs-bridge-test.py", "aprs-mail.py", "CHANGELOG.md", "docs/README.md",
-        "docs/aprs-mail.md", "docs/repository-map.md", "docs/testing.md", ".github/workflows/tests.yml"]
+        "docs/aprs-mail.md", "docs/repository-map.md", "docs/testing.md", ".github/workflows/tests.yml",
+        # and every file of the bare-call acknowledgement in d750-aprs
+        "d750-aprs.py", "aprschat.py", "config/aprs.conf.example", "docs/aprs.md", "docs/settings.md",
+        "tests/d750-aprs-test.py", "tests/aprs-mail-test.py", "tests/aprschat-test.py"]
 found = []
 for name in MINE:
     text = real_open(os.path.join(TOP, name), encoding="utf-8").read().lower()
