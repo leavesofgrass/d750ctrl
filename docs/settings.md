@@ -147,8 +147,14 @@ subcommands `transmit`, `digi` and `igate` change their own lines for you.
   the beacon's `fallback` copy.
 - `auto_ack`: `on` acknowledges messages addressed to this station's exact call, with its SSID.
   Any other word is off, and the log says which word it read at the start. Default: `on`. Change it
-  with `d750-aprs auto_ack off`; the socket's `auto_ack` saves it here too. A message to the bare
-  call, or to another of your SSIDs, is never acknowledged.
+  with `d750-aprs auto_ack off`; the socket's `auto_ack` saves it here too. A message to another of
+  your SSIDs is never acknowledged; one to the bare call only with `ack_bare_call` on.
+- `ack_bare_call`: `on` also acknowledges a numbered message addressed to the bare call (this
+  station's call with its SSID removed), from the bare call, under every guard of `auto_ack` and
+  within the same hourly caps. Any other word is off, and the log says which word it read at the
+  start. Default: `off`; off, nothing changes. `auto_ack off` or transmit off stop these
+  acknowledgements too. Change it by editing this file and restarting the daemon; there is no
+  command for it.
 
 ### KISS programs and the TNC
 

@@ -125,7 +125,12 @@ D750_CMD_PORT=4543 D750_PTT_PORT=4542 d750 status
   count, an unreadable outbox file kept aside as `.bad`, a second daemon refused by the lock, the try
   saved before the frame goes, the 60 seconds before APRS-IS takes over, never going back to the
   radio, the 30 seconds after a radio try, the destination rules, and control characters kept out of
-  the raw log. There is no TNC simulator: `tests/d750-sim.py` answers CAT only, so stand-ins inside
+  the raw log. With `ack_bare_call` it checks that the setting is off by default and changes nothing
+  then; that, on, an acknowledgement to the bare call goes from the bare call, read back from the
+  bytes on the stand-in port, under every guard and within the shared caps; that every other frame,
+  APRS-IS line and the login keep the station's own call; and that the digipeater never repeats
+  this station's own frame heard back or echoed. Its checks use made-up calls beginning with Q, a
+  series no station holds. There is no TNC simulator: `tests/d750-sim.py` answers CAT only, so stand-ins inside
   the test take the place of the serial port, the air and APRS-IS, and a clock that the test moves
   takes the place of the wall clock, so nothing waits. Every settings, state, log and socket path is
   moved into a throwaway folder before anything runs. It opens no port and transmits nothing.

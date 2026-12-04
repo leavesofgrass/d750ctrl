@@ -118,7 +118,8 @@ d750-aprs: APRS through the TM-D750's TNC in KISS mode.
   d750-aprs beacon             send the home beacon now
   d750-aprs announce           send the status message (status in aprs.conf) now; it also goes every 6 hours
   d750-aprs transmit on|off    allow or stop every transmission: beacons, messages, acks, KISS programs
-  d750-aprs auto_ack on|off    acknowledge messages to this exact call, or not
+  d750-aprs auto_ack on|off    acknowledge messages to this exact call (and, with ack_bare_call on,
+                               the bare call), or not
   d750-aprs igate on|off       gate what the radio hears to APRS-IS, and send this station's own
                                messages and acks there when needed (needs aprsis_pass)
   d750-aprs digi off|fillin|wide   repeat APRS packets: fillin for WIDE1-1 and our call, wide also WIDEn-N
@@ -170,7 +171,11 @@ no packet can make a line of its own.
 
 A message addressed to your call (with or without an SSID) is logged as "Message from CALL: text"
 and is not shown as an ordinary line. One to the bare call ends "Sent to CALL, not answered by this
-station". A message heard on the air for another of your SSIDs keeps its ordinary line and is also
+station". With `ack_bare_call = on` it ends "Sent to CALL, acknowledged by this station" when the
+acknowledgement went, or "Sent to CALL, not answered by this station: " and the reason when it did
+not (no message number, auto_ack is off, transmitting is off, the start or the clock, the hourly cap,
+the APRS-IS link down, or a sender this station does not answer). "Acknowledged" means handed to the
+TNC or to APRS-IS, not received by the sender. A message heard on the air for another of your SSIDs keeps its ordinary line and is also
 written to the message history, marked as not answered, with no notice.
 
 ### The beacon
@@ -221,7 +226,19 @@ needs `lat` and `lon` and needs transmit on. The log says "Beacon sent" when it 
 - With `auto_ack = on`, messages for this exact call are acknowledged: a message that came on the
   air is acknowledged on the air, and one that came by APRS-IS by APRS-IS only, never on the air.
   Only a sender with a valid call is answered, at most 10 acknowledgements an hour to one sender and
-  120 in all. A message to the bare call, or to another of your SSIDs, is never acknowledged.
+  120 in all. A message to another of your SSIDs is never acknowledged. A message to the bare call
+  is not acknowledged either, unless `ack_bare_call = on`.
+- With `ack_bare_call = on`, every copy of a numbered message to the bare call (your call with its
+  SSID removed) is acknowledged as well, from the bare call, the address the sender used. Every
+  other frame and line keeps the station's own call. The same guards hold: `auto_ack` and transmit
+  on, a valid sender, not in the first minute or with an implausible clock, the way back (radio for
+  radio, APRS-IS only for APRS-IS), and the caps of 10 and 120 an hour, shared with acknowledgements
+  to the station's own call. A message to the bare call with no number gets no acknowledgement. Its
+  event in the history carries `acked_as` with the call the acknowledgement came from. Whether
+  APRS-IS servers pass on a packet whose source differs from the login call is not checked here.
+  It is off by default; change it in aprs.conf and restart the daemon.
+- The digipeater never repeats a frame this station sent in the last 120 seconds, whatever source
+  call it carries, when it hears it back through another digipeater or as an echo from the TNC.
 - A message already seen in the last 30 minutes is not logged again. Message notices are at most 20
   an hour; past that they are logged only.
 - Every message event, in and out, is written to `~/.local/share/d750ctrl/log/messages.jsonl`, which

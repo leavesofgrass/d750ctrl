@@ -158,6 +158,8 @@ In a list:
   "and", and other characters a line cannot hold read as a question mark.
 - **Not answered by this station.**: the message was sent to your bare call or another of your
   SSIDs, so d750-aprs did not acknowledge it.
+- **Acknowledged by this station.**: the message was sent to your bare call and d750-aprs
+  acknowledged it, which it does only with `ack_bare_call = on` in aprs.conf.
 
 The states of a message you sent:
 

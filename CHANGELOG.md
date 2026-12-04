@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- New in d750-aprs: the setting `ack_bare_call`, off by default and off in
+  `config/aprs.conf.example`. Off, nothing changes. On, every copy of a numbered message to the bare
+  call (the station's call without its SSID) is acknowledged from the bare call, the address the
+  sender used, under the same guards as other acknowledgements (`auto_ack`, transmit, a valid sender,
+  the first minute and the clock, radio for radio and APRS-IS only for APRS-IS) and within the same
+  caps of 10 a sender and 120 an hour. The source is worked out from the settings, never from the
+  packet, and every other frame and line keeps the station's own call. The message's line and event
+  are written after the acknowledgement is tried: "acknowledged by this station" with `acked_as`, or
+  "not answered by this station" with the reason and `noack`. aprs-mail reads "Acknowledged by this
+  station." for such a message, and aprschat's history keeps `acked_as`.
+- New in d750-aprs: the engine remembers each frame it sends for 120 seconds, and the digipeater
+  never repeats one of them heard back through another digipeater or echoed, whatever its source.
+  The raw TX line shows the source actually used.
+
 - New: `aprs-bridge`, the station's half of APRS messages on the roost's web page. A small web
   service, standard library only, on the station computer's home address and one port, for the
   page's server's address only; both addresses are given with `--listen` and `--allow`, with no default.
@@ -34,7 +48,7 @@
   included, to a sender with a valid call, with the new `auto_ack` on, at most 10 an hour to one
   sender and 120 in all. A message that came by APRS-IS is acknowledged by APRS-IS only; with the
   link down, not at all (it used to fall back to the radio). A message to the bare call is logged and
-  noticed, never acknowledged; one heard for another of your SSIDs is written to the history, never
+  noticed, never acknowledged (with `ack_bare_call` off, the default; see above); one heard for another of your SSIDs is written to the history, never
   acknowledged or noticed.
 - Changed in d750-aprs: `send` with transmit off is refused, "Not queued: transmit is off.", and
   nothing is queued for later (it used to wait). Also refused: a destination that is not a call sign

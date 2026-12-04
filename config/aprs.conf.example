@@ -22,8 +22,13 @@ interval = 30
 # Change it with: d750-aprs transmit on. With it off, a send is refused, not queued.
 transmit = off
 # Acknowledge messages to this exact call, with its SSID: on, or off. Any other word is off. A message to
-# the bare call or to another of your SSIDs is never acknowledged. Change it with: d750-aprs auto_ack off
+# another of your SSIDs is never acknowledged; one to the bare call only with ack_bare_call on, below.
+# Change it with: d750-aprs auto_ack off
 auto_ack = on
+# Also acknowledge a numbered message to the bare call (your call without its SSID), from the bare call,
+# under the same guards and caps as auto_ack: on, or off. Any other word is off. Off by default.
+# Change it here, then restart the daemon.
+ack_bare_call = off
 
 # Where KISS programs can connect, space separated host:port.
 kiss_listen = 127.0.0.1:8001
