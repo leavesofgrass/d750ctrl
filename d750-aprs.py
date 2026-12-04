@@ -1305,6 +1305,8 @@ class Daemon:
             return False, "transmitting is off"
         src = self.call if source is None else source
         if via == "is":
+            if src not in (self.call, self.call.split("-")[0]):      # the same source check as send_frame's
+                return False, "not a source this station sends from"
             if not self.is_writer:
                 return False, "it came by APRS-IS and the link is down"
             if self._is_send(f"{src}>{self.conf['tocall']},TCPIP*:{info}"):
@@ -1426,14 +1428,22 @@ class Daemon:
         """A message to the bare call, with ack_bare_call on. Every copy with a number is acknowledged, within
         the caps, from base: the station's own call with its SSID removed, worked out by the caller from the
         settings. The ack is tried first; then the line and the event say truly whether it went, and why not.
-        A repeat writes no line, no event and no notice."""
-        why = []
+        A repeat writes no line, no event and no notice. When the ack's write raises, the message is still
+        logged, kept and noticed with the reason, and then the error goes on to the caller, as on the exact-call
+        path, where the line comes before the ack."""
+        why, failed = [], None
         if p.get("id"):
-            sent = self._ack(src, p["id"], via, source=base, why=why)
+            try:
+                sent = self._ack(src, p["id"], via, source=base, why=why)
+            except Exception as e:
+                sent, failed = False, e
+                why.append(f"the acknowledgement could not be sent: {type(e).__name__}")
         else:
             sent = False
             why.append("no message number")
         if self._seen((src, to, p.get("id"), p["text"])):
+            if failed is not None:
+                raise failed
             return
         inet = " through the internet" if via == "is" else ""
         if sent:
@@ -1444,6 +1454,8 @@ class Daemon:
             self.say(f"Message from {src}{inet}: {p['text']}. Sent to {to}, not answered by this station: {reason}")
             self.msg_event(dir="in", call=src, id=p.get("id"), text=p["text"], via=via, to=to, noack=True)
         self._push_message(src, p["text"])
+        if failed is not None:
+            raise failed
 
     def _from_is(self, line):
         """A line from APRS-IS: a message, acknowledgement or refusal for us, sent through the internet."""

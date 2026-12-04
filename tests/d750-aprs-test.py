@@ -1534,6 +1534,28 @@ def bare_own_check():
     d.transmit = True
     check("send_frame refuses a source that is not the station's call or its bare call",
           (d.send_frame(":Q1ABC    :ack5", source="Q9ZZZ"), d.serial.sent), (False, []))
+    check("the APRS-IS ack refuses a source that is not the station's call or its bare call",
+          (d._send_ack("Q1ABC", ":Q1ABC    :ack5", "is", source="Q9ZZZ"), d.is_writer.lines),
+          ((False, "not a source this station sends from"), []))
+
+
+def bare_write_raises():
+    """When the ack's write raises, the message to the bare call is still logged, kept and noticed, with the
+    reason; the error still reaches the caller, as on the exact-call path."""
+    d = mkq()
+    d.serial = FailingSerial()
+    raised = None
+    try:
+        d._for_us(msg("Q1ABC", QBASE, "the port fails", 5))
+    except OSError as e:
+        raised = type(e).__name__
+    check("a write that raises still reaches the caller", raised, "OSError")
+    check("the line says not answered and why", d.lines[-1] if d.lines else None,
+          f"Message from Q1ABC: the port fails. Sent to {QBASE}, not answered by this station: "
+          "the acknowledgement could not be sent: OSError")
+    e = events(d)[-1] if events(d) else {}
+    check("the event is kept with noack", (e.get("to"), e.get("noack"), "acked_as" in e), (QBASE, True, False))
+    check("and noticed", [t[1] for t in d.told], ["APRS from Q1ABC"])
 
 
 def bare_no_ssid():
@@ -1573,16 +1595,17 @@ def heard_back(frame, via_call="Q5DIG"):
 
 
 def bare_never_digipeated():
-    """Test 18: our own bare-call ack, heard back through another digipeater or echoed, is never repeated."""
-    for mode in ("wide", "fillin"):
-        for how in ("through another digipeater", "as an echo"):
-            d = mkq(digi=mode)
-            d._for_us(msg("Q1ABC", QBASE, "to the bare call", 5))
-            sent = aprs.KissReader().feed(d.serial.sent[0])[0]
-            heard = heard_back(sent) if how != "as an echo" else sent
-            check(f"digi {mode}, {how}: the copy is the same packet", aprs.frame_key(heard), aprs.frame_key(sent))
-            d.on_frame(heard)
-            check(f"digi {mode}, {how}: nothing more on the air", len(d.serial.sent), 1)
+    """Test 18: our own bare-call ack, heard back through another digipeater or echoed, is never repeated.
+    Fill-in is tried with the echo only: heard through another digipeater the copy has WIDE2-1 left, which
+    fill-in never takes, so that case would pass without the guard and prove nothing."""
+    for mode, how in (("wide", "through another digipeater"), ("wide", "as an echo"), ("fillin", "as an echo")):
+        d = mkq(digi=mode)
+        d._for_us(msg("Q1ABC", QBASE, "to the bare call", 5))
+        sent = aprs.KissReader().feed(d.serial.sent[0])[0]
+        heard = heard_back(sent) if how != "as an echo" else sent
+        check(f"digi {mode}, {how}: the copy is the same packet", aprs.frame_key(heard), aprs.frame_key(sent))
+        d.on_frame(heard)
+        check(f"digi {mode}, {how}: nothing more on the air", len(d.serial.sent), 1)
     d = mkq(digi="wide")
     d._for_us(msg("Q1ABC", QBASE, "to the bare call", 5))
     check("the memory holds the frame sent", len(d.own_sent), 1)
@@ -1596,7 +1619,7 @@ def bare_never_digipeated():
 
 for g in (bare_acked_from_bare_call, bare_transmit_off, bare_auto_ack_off, bare_start_and_clock, bare_caps_shared, bare_repeat,
           bare_no_number, bare_other_ssid, bare_by_internet, bare_refused_senders, bare_line_and_event, bare_no_leak,
-          bare_socket_off, bare_own_check, bare_no_ssid, bare_off_by_default, bare_never_digipeated):
+          bare_socket_off, bare_own_check, bare_no_ssid, bare_off_by_default, bare_never_digipeated, bare_write_raises):
     group(g)
 import shutil
 for folder in folders:
