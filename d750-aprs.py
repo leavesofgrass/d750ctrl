@@ -14,7 +14,8 @@ acknowledgements to APRS-IS when needed: an acknowledgement for a message
 that came by APRS-IS, and a message the radio could not deliver.
 
 The station's own messages and acknowledgements have limits of their own:
-acknowledgements only for this exact call and per sender and per hour, 60
+acknowledgements only for this exact call (and, with ack_bare_call on, for the
+bare call, sent from the bare call) and per sender and per hour, 60
 messages an hour, nothing in the first minute after a start or while the
 clock reads earlier than the saved state, and nothing older than 30 minutes.
 The waiting messages are kept in aprs-outbox.json beside the state file, and
@@ -96,6 +97,7 @@ ACK_PER_SENDER = 10       # acknowledgements to one sender in any hour
 ACK_ALL = 120             # acknowledgements to all senders in any hour
 PUSH_CAP = 20             # message notices in any hour
 SEEN_KEEP = 1800          # seconds a message is remembered, so a repeat is not a new one
+OWN_KEEP = 120            # seconds a frame this station sent is remembered, so the digipeater never repeats it
 LOCKED_WORDS = "Another d750-aprs daemon holds the lock. This one stops."
 REFUSED_NAMES = ("BLN", "NWS", "SKY", "CWA", "BOM")
 
@@ -176,6 +178,7 @@ DEFAULTS = {
     "interval": "30",
     "transmit": "off",
     "auto_ack": "on",
+    "ack_bare_call": "off",
     "kiss_listen": "127.0.0.1:8001",
     "units": "mi",
     "tocall": "APZ750",
@@ -878,6 +881,10 @@ class Daemon:
         self.transmit = conf["transmit"].lower() in ("on", "yes", "true")
         self.auto_ack_word = conf.get("auto_ack", DEFAULTS["auto_ack"])
         self.auto_ack = self.auto_ack_word.strip().lower() == "on"     # any word but on means off
+        # Acknowledge a numbered message to the bare call too, from the bare call. Read once, at the start.
+        self.ack_bare_call_word = conf.get("ack_bare_call", DEFAULTS["ack_bare_call"])
+        self.ack_bare_call = self.ack_bare_call_word.strip().lower() == "on"     # any word but on means off
+        self.own_sent = {}             # frame key -> monotonic time, for every frame sent in the last OWN_KEEP
         self.kiss = KissReader()
         self.clients = set()
         self.serial = None
@@ -1083,19 +1090,40 @@ class Daemon:
             f.write(f"{now:%H:%M:%S} {no_controls(line)}\n")
 
     # -- sending
-    def send_frame(self, info, path=None, why=""):
+    def send_frame(self, info, path=None, why="", *, source=None):
+        """One frame on the air, from the station's call. Only _ack passes source, and only the bare call, worked
+        out from the settings; any other source is refused. Every frame sent is remembered for OWN_KEEP seconds."""
         if not self.transmit:
             self.say(f"Held back, transmitting is off: {why or info[:40]}")
             return False
         if not self.serial:
             self.say(f"Not sent, the TNC is not connected: {why or info[:40]}")
             return False
-        frame = ax25_encode(self.call, self.conf["tocall"], self.path if path is None else path, info)
+        src = self.call if source is None else source
+        if src not in (self.call, self.call.split("-")[0]):
+            self.say(f"Not sent, not a source this station sends from: {why or info[:40]}")
+            return False
+        frame = ax25_encode(src, self.conf["tocall"], self.path if path is None else path, info)
+        self._own_remember(frame)
         self.serial.write(kiss_encode(frame))
-        self.raw("TX " + tnc2(self.call, self.conf["tocall"], [(p, False) for p in (self.path if path is None else path)], info))
+        self.raw("TX " + tnc2(src, self.conf["tocall"], [(p, False) for p in (self.path if path is None else path)], info))
         for w in list(self.clients):
             self._client_write(w, kiss_encode(frame))
         return True
+
+    def _own_prune(self):
+        """Forget the frames sent more than OWN_KEEP seconds ago, by the clock that never steps."""
+        mono = self.mono()
+        self.own_sent = {k: t for k, t in self.own_sent.items() if 0 <= mono - t < OWN_KEEP}
+        return mono
+
+    def _own_remember(self, frame):
+        """Remember a frame this station sends, by its key: source, destination and everything after the
+        addresses. The path is left out, since a digipeater changes it and the copy heard back must match."""
+        mono = self._own_prune()
+        key = frame_key(frame)
+        if key:
+            self.own_sent[key] = mono
 
     def beacon(self, why="timer"):
         if not self.home:
@@ -1230,39 +1258,67 @@ class Daemon:
         self.say(f"Message not queued: {why}.")
         return f"Not queued: {why}."
 
-    def _ack(self, to, msgid, via="rf"):
+    def _ack(self, to, msgid, via="rf", source=None, why=None):
         """Acknowledge the way the message came: on the air for the air, through APRS-IS for APRS-IS, never
         the other way. Only to a valid sender, with auto_ack and transmit on, past the first minute, with a
-        plausible clock, and within the caps per sender and in all. True when it went."""
+        plausible clock, and within the caps per sender and in all. True when it went. source is the bare call
+        for an acknowledgement to the bare call, and None for every other. When it does not go, the reason, in
+        the words it logs, is added to the list why, when one is given."""
+        def no(reason):
+            if why is not None:
+                why.append(reason)
+            return False
+
         to = to.upper()
         if not valid_call(to) or to in (self.call, self.call.split("-")[0]):
             self.raw(f"Not acknowledged, not a sender this station answers: {msgid} from {to[:12]}")
-            return False
+            return no("not a sender this station answers")
         if not self.auto_ack:
             self.say(f"Not acknowledged, auto_ack is off: {msgid} from {to}")
-            return False
+            return no("auto_ack is off")
         if not self.transmit:
             self.say(f"Held back, transmitting is off: the acknowledgement to {to}")
-            return False
+            return no("transmitting is off")
         mono = self.mono()
         if mono - self.started_mono < START_HOLD or not self._clock_ok():
             self.raw(f"Not acknowledged, the daemon is starting or the clock is not plausible: {msgid} from {to}")
-            return False
+            return no("the daemon is starting or the clock is not plausible")
         self.ack_times = [(t, c) for t, c in self.ack_times if mono - t < HOUR]
         if (sum(1 for _, c in self.ack_times if c == to) >= ACK_PER_SENDER or len(self.ack_times) >= ACK_ALL):
             self.raw(f"Not acknowledged, past the hourly acknowledgement cap: {msgid} from {to}")
-            return False
+            return no("past the hourly acknowledgement cap")
         info = f":{to:<9}:ack{msgid}"
-        if via == "is":
-            if not self.is_writer:
-                self.raw(f"Not acknowledged, it came by APRS-IS and the link is down: {msgid} from {to}")
-                return False
-            sent = self._is_send(f"{self.call}>{self.conf['tocall']},TCPIP*:{info}")
-        else:
-            sent = self.send_frame(info, why=f"the acknowledgement to {to}")
+        if via == "is" and not self.is_writer:
+            self.raw(f"Not acknowledged, it came by APRS-IS and the link is down: {msgid} from {to}")
+            return no("it came by APRS-IS and the link is down")
+        sent, reason = self._send_ack(to, info, via, source)
         if sent:
             self.ack_times.append((mono, to))
-        return sent
+            return True
+        return no(reason)
+
+    def _send_ack(self, to, info, via, source=None):
+        """Send one acknowledgement, already allowed by _ack: by APRS-IS or on the air, from source when given
+        (the bare call) or the station's call. Its own transmit check, beside _ack's, since _is_send has none.
+        Gives (sent, the reason when not sent)."""
+        if not self.transmit:
+            return False, "transmitting is off"
+        src = self.call if source is None else source
+        if via == "is":
+            if not self.is_writer:
+                return False, "it came by APRS-IS and the link is down"
+            if self._is_send(f"{src}>{self.conf['tocall']},TCPIP*:{info}"):
+                return True, None
+            return False, "the APRS-IS write failed"
+        if source is None:
+            sent = self.send_frame(info, why=f"the acknowledgement to {to}")
+        else:
+            sent = self.send_frame(info, why=f"the acknowledgement to {to}", source=source)
+        if sent:
+            return True, None
+        if not self.transmit:
+            return False, "transmitting is off"
+        return False, "the TNC is not connected" if not self.serial else "not a source this station sends from"
 
     def _clock_ok(self, now=None):
         """The clock is plausible: later than the newest time in the saved state. Said once while it is not."""
@@ -1333,6 +1389,10 @@ class Daemon:
         to = p.get("to", "").upper()
         if p["type"] == "message":
             exact = to == self.call
+            base = self.call.split("-")[0]           # from the settings, never from the packet
+            if self.ack_bare_call and not exact and to == base:
+                self._for_bare_call(p, src, to, base, via)
+                return
             if not self._seen((src, to, p.get("id"), p["text"])):
                 inet = " through the internet" if via == "is" else ""
                 if exact:
@@ -1362,6 +1422,29 @@ class Daemon:
                 self.msg_event(dir="out", call=m["to"], id=p["id"], state="rejected")
                 self._end_group(m["group"], "failed")      # the other parts go no further
 
+    def _for_bare_call(self, p, src, to, base, via):
+        """A message to the bare call, with ack_bare_call on. Every copy with a number is acknowledged, within
+        the caps, from base: the station's own call with its SSID removed, worked out by the caller from the
+        settings. The ack is tried first; then the line and the event say truly whether it went, and why not.
+        A repeat writes no line, no event and no notice."""
+        why = []
+        if p.get("id"):
+            sent = self._ack(src, p["id"], via, source=base, why=why)
+        else:
+            sent = False
+            why.append("no message number")
+        if self._seen((src, to, p.get("id"), p["text"])):
+            return
+        inet = " through the internet" if via == "is" else ""
+        if sent:
+            self.say(f"Message from {src}{inet}: {p['text']}. Sent to {to}, acknowledged by this station")
+            self.msg_event(dir="in", call=src, id=p.get("id"), text=p["text"], via=via, to=to, acked_as=base)
+        else:
+            reason = why[0] if why else "not sent"
+            self.say(f"Message from {src}{inet}: {p['text']}. Sent to {to}, not answered by this station: {reason}")
+            self.msg_event(dir="in", call=src, id=p.get("id"), text=p["text"], via=via, to=to, noack=True)
+        self._push_message(src, p["text"])
+
     def _from_is(self, line):
         """A line from APRS-IS: a message, acknowledgement or refusal for us, sent through the internet."""
         d = parse_tnc2(line)
@@ -1387,7 +1470,9 @@ class Daemon:
             self.raw(f"DIGI skipped {key[0]}: another station repeated it first")
         seen = key in self.heard_keys
         self.heard_keys.setdefault(key, now)
-        if self.digi == "off" or seen or key[0] == self.call.upper() or not (self.transmit and self.serial):
+        self._own_prune()
+        own = key in self.own_sent         # a frame this station sent, heard back or echoed, whatever its source
+        if self.digi == "off" or seen or own or key[0] == self.call.upper() or not (self.transmit and self.serial):
             return None
         out = digi_frame(frame, self.call, self.digi, self.digi_aliases, int(self.conf["digi_max_hops"]))
         if not out:
@@ -1739,6 +1824,8 @@ class Daemon:
         self.tnc_down_since = self.started_mono
         self.say(f"d750-aprs for {self.call} starting. Transmitting is {'on' if self.transmit else 'off'}.")
         self.say(f"Auto ack is {'on' if self.auto_ack else 'off'}: aprs.conf says auto_ack = {self.auto_ack_word.strip()[:20] or 'nothing'}.")
+        self.say(f"Ack to the bare call is {'on' if self.ack_bare_call else 'off'}: aprs.conf says ack_bare_call = "
+                 f"{self.ack_bare_call_word.strip()[:20] or 'nothing'}.")
         if self.outbox:
             self.say(f"{len(self.outbox)} messages waiting from before the start; none goes out in the first "
                      f"{START_HOLD} seconds.")
@@ -2144,7 +2231,8 @@ USAGE = """d750-aprs: APRS through the TM-D750's TNC in KISS mode.
   d750-aprs beacon             send the home beacon now
   d750-aprs announce           send the status message (status in aprs.conf) now; it also goes every 6 hours
   d750-aprs transmit on|off    allow or stop every transmission: beacons, messages, acks, KISS programs
-  d750-aprs auto_ack on|off    acknowledge messages to this exact call, or not
+  d750-aprs auto_ack on|off    acknowledge messages to this exact call (and, with ack_bare_call on in
+                               aprs.conf, the bare call), or not
   d750-aprs igate on|off       gate what the radio hears to APRS-IS, and send this station's own
                                messages and acks there when needed (needs aprsis_pass)
   d750-aprs digi off|fillin|wide   repeat APRS packets: fillin for WIDE1-1 and our call, wide also WIDEn-N

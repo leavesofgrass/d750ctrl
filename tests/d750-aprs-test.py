@@ -1252,6 +1252,352 @@ for g in (exact_address_ack, valid_sender, ack_caps, internet_only_ack, auto_ack
           cli_off_first, is_copies_held, own_transmit_checks, save_fail_not_queued, timers_go_on, transmit_off_expires,
           outbox_entries_checked, socket_off_save_fails, runtime_folder):
     group(g)
+
+# ---------------------------------------------------------------- ack_bare_call: acknowledging the bare call
+# Made-up calls of a valid shape that no real station holds: no call-sign series begins with Q. The station is
+# Q0TST-2, its bare call Q0TST, another of its SSIDs Q0TST-7. Every check that reads a source call uses the real
+# send_frame with the stand-in serial port and decodes the bytes; nothing opens a port or reaches a network.
+QME, QBASE, QOTHER = "Q0TST-2", "Q0TST", "Q0TST-7"
+
+
+def mkq(**conf):
+    """A daemon as mk makes it, for the station Q0TST-2 with ack_bare_call on, sending through the real send_frame."""
+    d = mk(**dict(dict(call=QME, ack_bare_call="on"), **conf))
+    d.send_frame = aprs.Daemon.send_frame.__get__(d)
+    return d
+
+
+def on_air(d):
+    """Every frame on the stand-in serial port, decoded: (source, destination, path, info)."""
+    out = []
+    for frame in aprs.KissReader().feed(b"".join(d.serial.sent)):
+        dec = aprs.ax25_decode(frame)
+        out.append((dec[0], dec[1], [c for c, _ in dec[2]], dec[3]) if dec else None)
+    return out
+
+
+def sources(d):
+    return [f[0] for f in on_air(d)]
+
+
+def bare_acked_from_bare_call():
+    """Tests 1 and 2: a numbered message to the bare call is acked, to the sender, with its number, from the bare
+    call; the raw TX line shows that source."""
+    d = mkq()
+    d._for_us(msg("Q1ABC", QBASE, "to the bare call", 5))
+    check("bare call on: one ack to the sender with its number", [(f[1], f[3]) for f in on_air(d)], [("APZ750", ":Q1ABC    :ack5")])
+    check("bare call on: the ack's source is the bare call", sources(d), [QBASE])
+    check("bare call on: the raw TX line shows the source used",
+          [r for r in d.raws if r.startswith("TX ")], [f"TX {QBASE}>APZ750,WIDE1-1,WIDE2-1::Q1ABC    :ack5"])
+    check("bare call on: the station's own call is unchanged", d.call, QME)
+    d = mkq()
+    d._for_us(msg("Q2XYZ-9", QBASE, "from a handheld", 6))
+    d._for_us(msg(QOTHER, QBASE, "from another of the station's radios", 7))
+    check("bare call on: senders with an SSID, the station's other SSID among them, are acked",
+          [(f[0], f[3]) for f in on_air(d)], [(QBASE, ":Q2XYZ-9  :ack6"), (QBASE, f":{QOTHER:<9}:ack7")])
+
+
+def bare_transmit_off():
+    """Test 3: transmit off, no ack, by radio or by APRS-IS."""
+    d = mkq(transmit="off")
+    d.is_writer = ISWriter()
+    d._for_us(msg("Q1ABC", QBASE, "heard", 5))
+    d._from_is(f"Q2XYZ-9>APRS,TCPIP*,qAC,T2TEST::{QBASE:<9}:by the web{{6")
+    check("bare call, transmit off: nothing on the air", d.serial.sent, [])
+    check("bare call, transmit off: nothing to APRS-IS", d.is_writer.lines, [])
+
+
+def bare_auto_ack_off():
+    """Test 4: auto_ack off, no ack, and the text log says so."""
+    d = mkq(auto_ack="off")
+    d._for_us(msg("Q1ABC", QBASE, "hello", 12))
+    check("bare call, auto_ack off: no ack", d.serial.sent, [])
+    check("bare call, auto_ack off: said in the log", "Not acknowledged, auto_ack is off: 12 from Q1ABC" in d.lines, True)
+
+
+def bare_start_and_clock():
+    """Test 5: nothing in the first 60 seconds, and nothing with a clock earlier than the saved state."""
+    d = mkq(started_ago=10)
+    d._for_us(msg("Q1ABC", QBASE, "too soon", 3))
+    check("bare call: no ack in the first 60 seconds", d.serial.sent, [])
+    d = mkq(state={"msgno": 4, "last_beacon": NOW + 1000})
+    d._for_us(msg("Q1ABC", QBASE, "clock behind", 3))
+    check("bare call: no ack with an implausible clock", d.serial.sent, [])
+
+
+def bare_caps_shared():
+    """Test 6: the caps of 10 a sender and 120 in all count bare-call acks with acks to the station's own call."""
+    d = mkq()
+    for n in range(5):
+        d._for_us(msg("Q1ABC", QME, f"to the station {n}", n + 1))
+        d._for_us(msg("Q1ABC", QBASE, f"to the bare call {n}", n + 21))
+    check("ten acks to one sender, both addresses", len(d.serial.sent), aprs.ACK_PER_SENDER)
+    d._for_us(msg("Q1ABC", QBASE, "one too many", 40))
+    d._for_us(msg("Q1ABC", QME, "one too many", 41))
+    check("then the sender's cap holds for both addresses", len(d.serial.sent), aprs.ACK_PER_SENDER)
+    d = mkq()
+    for s in range(13):
+        for n in range(aprs.ACK_PER_SENDER):
+            d._for_us(msg(f"Q1A{s:02d}", QBASE if n % 2 else QME, f"note {n}", n + 1))
+    check("at most 120 acks an hour in all, both addresses", len(d.serial.sent), aprs.ACK_ALL)
+
+
+def bare_repeat():
+    """Test 7: a repeat is acked again, and logged and pushed once."""
+    d = mkq()
+    d._for_us(msg("Q1ABC", QBASE, "say it twice", 8))
+    d._for_us(msg("Q1ABC", QBASE, "say it twice", 8))
+    check("bare call: every copy is acked", [f[3] for f in on_air(d)], [":Q1ABC    :ack8", ":Q1ABC    :ack8"])
+    check("bare call: one event", len([e for e in events(d) if e["dir"] == "in"]), 1)
+    check("bare call: one notice", len([t for t in d.told if t[1] == "APRS from Q1ABC"]), 1)
+    check("bare call: one message line", len([x for x in d.lines if x.startswith("Message from Q1ABC")]), 1)
+
+
+def bare_no_number():
+    """Test 8: a message to the bare call with no number is logged and pushed, not acked, with the reason."""
+    d = mkq()
+    d._for_us(msg("Q1ABC", QBASE, "no number here"))
+    check("bare call, no number: no ack", d.serial.sent, [])
+    check("bare call, no number: the line says why", d.lines[-1],
+          f"Message from Q1ABC: no number here. Sent to {QBASE}, not answered by this station: no message number")
+    check("bare call, no number: kept with noack", (events(d)[-1]["to"], events(d)[-1].get("noack"), "acked_as" in events(d)[-1]),
+          (QBASE, True, False))
+    check("bare call, no number: noticed", [t[1] for t in d.told], ["APRS from Q1ABC"])
+
+
+def bare_other_ssid():
+    """Test 9: a message heard to another of the station's SSIDs is kept with noack, never pushed, never acked."""
+    d = mkq()
+    d.on_frame(aprs.ax25_encode("Q1ABC", "APRS", [], f":{QOTHER:<9}:to my other radio{{8"))
+    check("other SSID, setting on: no ack", d.serial.sent, [])
+    check("other SSID, setting on: kept with noack", (events(d)[-1]["to"], events(d)[-1].get("noack")), (QOTHER, True))
+    check("other SSID, setting on: no notice", d.told, [])
+
+
+def bare_by_internet():
+    """Test 10: a message that came by APRS-IS is acked by APRS-IS only, and not at all with the link down."""
+    d = mkq()
+    d._from_is(f"Q2XYZ-9>APRS,TCPIP*,qAC,T2TEST::{QBASE:<9}:link down{{9")
+    check("bare call by APRS-IS, link down: no ack anywhere", d.serial.sent, [])
+    check("bare call by APRS-IS, link down: the line says why", d.lines[-1].endswith(
+        f"Sent to {QBASE}, not answered by this station: it came by APRS-IS and the link is down"), True)
+    d.is_writer = ISWriter()
+    d._from_is(f"Q2XYZ-9>APRS,TCPIP*,qAC,T2TEST::{QBASE:<9}:link up{{10")
+    check("bare call by APRS-IS: the ack by APRS-IS only, from the bare call",
+          (d.serial.sent, d.is_writer.lines), ([], [f"{QBASE}>APZ750,TCPIP*::Q2XYZ-9  :ack10"]))
+
+
+def bare_refused_senders():
+    """Test 11: no ack to N0CALL, a bulletin name, the station's own calls, or SSID 0."""
+    d = mkq()
+    d.is_writer = ISWriter()
+    for src in ("N0CALL", "BLN1AB", QBASE, QME, "Q1ABC-0"):
+        d._for_us(msg(src, QBASE, f"from {src}", 7))
+    check("bare call: no ack to a refused sender", (d.serial.sent, d.is_writer.lines), ([], []))
+    check("bare call: each said as not answered, with the reason",
+          len([x for x in d.lines if x.endswith("not answered by this station: not a sender this station answers")]), 5)
+
+
+def bare_line_and_event():
+    """Test 12: the line and the event say acknowledged and acked_as when the ack went; not answered, the reason and
+    noack when it did not."""
+    d = mkq()
+    d._for_us(msg("Q1ABC", QBASE, "hello there", 5))
+    e = events(d)[-1]
+    check("acked: the line", d.lines[-1], f"Message from Q1ABC: hello there. Sent to {QBASE}, acknowledged by this station")
+    check("acked: the event", (e["to"], e.get("acked_as"), "noack" in e, e["id"], e["via"]), (QBASE, QBASE, False, "5", "rf"))
+    for name, conf, why in (("starting", dict(started_ago=10), "the daemon is starting or the clock is not plausible"),
+                            ("transmit off", dict(transmit="off"), "transmitting is off")):
+        d = mkq(**conf)
+        d._for_us(msg("Q1ABC", QBASE, "hello there", 5))
+        e = events(d)[-1]
+        check(f"not acked, {name}: the line", d.lines[-1],
+              f"Message from Q1ABC: hello there. Sent to {QBASE}, not answered by this station: {why}")
+        check(f"not acked, {name}: the event", (e.get("noack"), "acked_as" in e), (True, False))
+    d = mkq()
+    for n in range(aprs.ACK_PER_SENDER):
+        d._for_us(msg("Q1ABC", QME, f"fill {n}", n + 1))
+    d._for_us(msg("Q1ABC", QBASE, "past the cap", 50))
+    check("not acked, cap: the line", d.lines[-1],
+          f"Message from Q1ABC: past the cap. Sent to {QBASE}, not answered by this station: past the hourly acknowledgement cap")
+    check("not acked, cap: the event", (events(d)[-1].get("noack"), "acked_as" in events(d)[-1]), (True, False))
+
+
+class FailingSerial(FakeSerial):
+    def write(self, b):
+        raise OSError("the stand-in port fails this write")
+
+
+class StopReader(Reader):
+    """The file's Reader, which stops the APRS-IS loop at its second read, once the login line is written."""
+
+    def __init__(self, line):
+        super().__init__(line)
+        self.reads = 0
+
+    async def readline(self):
+        self.reads += 1
+        if self.reads > 1:
+            raise asyncio.CancelledError()
+        return await super().readline()
+
+
+def bare_no_leak():
+    """Test 13: after a bare-call ack, every other frame and line carries the station's own call."""
+    d = mkq(lat="45.5", lon="-122.7", status="Test status", digi="wide", aprsis_beacon="on",
+            aprsis_pass="12345")
+    d._for_us(msg("Q1ABC", QBASE, "first the bare call", 5))
+    check("no leak: the bare-call ack first", sources(d), [QBASE])
+    n = len(d.serial.sent)
+    d.is_writer = ISWriter()
+    d._for_us(msg("Q1ABC", QME, "then the station", 6))
+    d.beacon("test")
+    d.announce("test")
+    ids = d.send_message("Q2XYZ-9", "a message try")
+    d._outbox_pass()
+    d.on_frame(aprs.ax25_encode("Q3DEF-7", "APRS", ["WIDE1-1"], ">digipeat me"))
+    after = on_air(d)[n:]
+    check("no leak: ack, beacon, status, message try and the repeat", [(f[0], f[3][:4]) for f in after],
+          [(QME, ":Q1A"), (QME, "=453"), (QME, ">Tes"), (QME, ":Q2X"), ("Q3DEF-7", ">dig")])
+    check("no leak: every raw TX line after it carries the station's call",
+          [r.split(">")[0] for r in d.raws if r.startswith("TX ")][1:], ["TX " + QME] * 4)
+    d.is_writer = ISWriter()
+    d._from_is(f"Q2XYZ-9>APRS,TCPIP*,qAC,T2TEST::{QBASE:<9}:by the web{{9")
+    check("no leak: the bare-call ack by APRS-IS", d.is_writer.lines, [f"{QBASE}>APZ750,TCPIP*::Q2XYZ-9  :ack9"])
+    d.is_writer = ISWriter()
+    d._from_is(f"Q2XYZ-9>APRS,TCPIP*,qAC,T2TEST::{QME:<9}:to the station{{10")
+    d.beacon("test")
+    d.conf["aprsis_beacon"] = "fallback"
+    d.beacon_watch = 7.0
+    d._beacon_check(7.0)
+    d.announce("test")
+    m = d.outbox[ids[0]]
+    m.update(path="is", last_rf=0.0)
+    d.last_rf_mono.pop(ids[0], None)
+    d._try_is(ids[0], m, d.c.wall)
+    d.on_frame(aprs.ax25_encode("Q3DEF-7", "APRS", [], ">gate me"))
+    lines = d.is_writer.lines
+    check("no leak: ack, direct beacon, fallback, status and message try by APRS-IS",
+          [x.split(">")[0] for x in lines[:5]], [QME] * 5)
+    check("no leak: the kinds of APRS-IS line", [x.split(":", 1)[1][:4] for x in lines[:5]],
+          [":Q2X", "=453", "=453", ">Tes", ":Q2X"])
+    check("no leak: the iGate line names the station's call", lines[5:], [f"Q3DEF-7>APRS,qAR,{QME}:>gate me"])
+    logins = []
+    real_open_connection = asyncio.open_connection
+
+    async def stand_in(host, port):
+        w = Writer()
+        logins.append(w)
+        return StopReader("# aprsc test\n"), w
+
+    asyncio.open_connection = stand_in
+    try:
+        asyncio.run(d._aprsis())
+    except asyncio.CancelledError:
+        pass
+    finally:
+        asyncio.open_connection = real_open_connection
+    check("no leak: the login line", [w.out.decode().split(" pass ")[0] for w in logins], [f"user {QME}"])
+    d = mkq()
+    d.serial = FailingSerial()
+    try:
+        d._for_us(msg("Q1ABC", QBASE, "the write fails", 5))
+    except OSError:
+        pass
+    check("no leak: the station's call is unchanged after a write that raises", d.call, QME)
+    d.serial = FakeSerial()
+    d._for_us(msg("Q1ABC", QME, "after the failure", 6))
+    check("no leak: and the next ack to the station comes from the station", sources(d), [QME])
+
+
+def bare_socket_off():
+    """Test 14: transmit turned off through the socket stops the next bare-call ack at once, with a save failure."""
+    real_set = aprs.set_conf
+    aprs.set_conf = failing
+    try:
+        d = mkq()
+        control(d, "transmit off")
+        d._for_us(msg("Q1ABC", QBASE, "right after", 5))
+        check("bare call: transmit off by the socket, save failed, no ack", d.serial.sent, [])
+    finally:
+        aprs.set_conf = real_set
+
+
+def bare_own_check():
+    """Test 15: the code that sends an acknowledgement checks transmit itself, by radio and by APRS-IS."""
+    d = mkq()
+    d.is_writer = ISWriter()
+    d.transmit = False                         # straight in memory: only the sender's own check can stop it
+    for via in ("rf", "is"):
+        d._send_ack("Q1ABC", ":Q1ABC    :ack5", via, source=QBASE)
+    check("the ack sender with transmit off sends nothing", (d.serial.sent, d.is_writer.lines), ([], []))
+    d.transmit = True
+    check("send_frame refuses a source that is not the station's call or its bare call",
+          (d.send_frame(":Q1ABC    :ack5", source="Q9ZZZ"), d.serial.sent), (False, []))
+
+
+def bare_no_ssid():
+    """Test 16: a station with no SSID: a message to its call is acked from its call as today; no second path."""
+    d = mkq(call="Q4NOS")
+    d._for_us(msg("Q1ABC", "Q4NOS", "to a call with no SSID", 5))
+    check("no SSID: one ack, from the call", [(f[0], f[3]) for f in on_air(d)], [("Q4NOS", ":Q1ABC    :ack5")])
+    check("no SSID: the exact-call event, no noack or acked_as", sorted(k for k in events(d)[-1] if k in ("noack", "acked_as")), [])
+    check("no SSID: the exact-call line", d.lines[-1], "Message from Q1ABC: to a call with no SSID")
+
+
+def bare_off_by_default():
+    """Test 17: off, the default, a numbered message to the bare call gets no ack, and reads as today."""
+    check("ack_bare_call is off by default", aprs.DEFAULTS.get("ack_bare_call"), "off")
+    d = mk(call=QME)
+    d.send_frame = aprs.Daemon.send_frame.__get__(d)
+    d._for_us(msg("Q1ABC", QBASE, "to the bare call", 5))
+    check("off: no ack", d.serial.sent, [])
+    check("off: the line as today", d.lines[-1], f"Message from Q1ABC: to the bare call. Sent to {QBASE}, not answered by this station")
+    e = dict(events(d)[-1])
+    e.pop("t")
+    check("off: the event as today", e, {"dir": "in", "call": "Q1ABC", "id": "5", "text": "to the bare call", "via": "rf",
+                                         "to": QBASE, "noack": True})
+    for word in ("onn", "yes", "", "ON "):
+        check(f"ack_bare_call {word!r}: on only for on", mk(call=QME, ack_bare_call=word).ack_bare_call, word.strip().lower() == "on")
+
+
+def heard_back(frame, via_call="Q5DIG"):
+    """The same frame as heard through another digipeater: its call used, WIDE2-1 left."""
+    out = bytearray(frame[:14])
+    out[13] &= 0xFE                              # the source is no longer the last address
+    out += aprs._addr_encode(via_call, repeated=True) + aprs._addr_encode("WIDE2-1", last=True)
+    i = 14
+    while not frame[i - 1] & 0x01:
+        i += 7
+    return bytes(out) + frame[i:]
+
+
+def bare_never_digipeated():
+    """Test 18: our own bare-call ack, heard back through another digipeater or echoed, is never repeated."""
+    for mode in ("wide", "fillin"):
+        for how in ("through another digipeater", "as an echo"):
+            d = mkq(digi=mode)
+            d._for_us(msg("Q1ABC", QBASE, "to the bare call", 5))
+            sent = aprs.KissReader().feed(d.serial.sent[0])[0]
+            heard = heard_back(sent) if how != "as an echo" else sent
+            check(f"digi {mode}, {how}: the copy is the same packet", aprs.frame_key(heard), aprs.frame_key(sent))
+            d.on_frame(heard)
+            check(f"digi {mode}, {how}: nothing more on the air", len(d.serial.sent), 1)
+    d = mkq(digi="wide")
+    d._for_us(msg("Q1ABC", QBASE, "to the bare call", 5))
+    check("the memory holds the frame sent", len(d.own_sent), 1)
+    d.c.tick(aprs.OWN_KEEP + 1)
+    d._digi_consider(aprs.ax25_encode("Q3DEF-7", "APRS", [], ">another"))
+    check("after 120 seconds the memory has let it go", d.own_sent, {})
+    d = mkq(digi="wide")
+    d.on_frame(heard_back(aprs.ax25_encode("Q3DEF-7", "APRS", ["WIDE1-1", "WIDE2-1"], ">not ours")))
+    check("a frame from another station is still repeated", sources(d), ["Q3DEF-7"])
+
+
+for g in (bare_acked_from_bare_call, bare_transmit_off, bare_auto_ack_off, bare_start_and_clock, bare_caps_shared, bare_repeat,
+          bare_no_number, bare_other_ssid, bare_by_internet, bare_refused_senders, bare_line_and_event, bare_no_leak,
+          bare_socket_off, bare_own_check, bare_no_ssid, bare_off_by_default, bare_never_digipeated):
+    group(g)
 import shutil
 for folder in folders:
     shutil.rmtree(folder, ignore_errors=True)
