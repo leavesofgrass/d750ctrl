@@ -521,7 +521,11 @@ class Mailbox:
             self.write(line)
         if changed:
             self.write("Some characters were changed.")
-        if e["dir"] == "in" and (e.get("noack") or (e.get("to") and e["to"] != self.call)):
+        if e["dir"] == "in" and e.get("acked_as") and not e.get("noack"):
+            # A message to the bare call that the engine acknowledged, with ack_bare_call on.
+            to = self.name(e.get("to")) if e.get("to") else ""
+            self.write(f"To {to}. Acknowledged by this station." if to else "Acknowledged by this station.")
+        elif e["dir"] == "in" and (e.get("noack") or (e.get("to") and e["to"] != self.call)):
             to = self.name(e.get("to")) if e.get("to") else ""
             self.write(f"To {to}. Not answered by this station." if to else "Not answered by this station.")
         self.flush()

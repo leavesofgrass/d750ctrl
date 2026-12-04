@@ -808,6 +808,25 @@ check("in a terminal, the pasted guided block asked its questions", (b"To which 
       (True, True))
 check("and the pasted yes was flushed, so nothing sent", (b"Cancelled. Nothing was sent." in screen, sends()), (True, []))
 
+# ---------------------------------------------------------------- ack_bare_call: acknowledged or not answered
+# A message log of its own: one message to the bare call that the engine acknowledged (acked_as), one it did not
+# (noack). The station's call is W7TST-2, from the test settings.
+BARE_LOG = os.path.join(tmp, "bare-log")
+os.makedirs(BARE_LOG)
+with real_open(os.path.join(BARE_LOG, "messages.jsonl"), "w", encoding="utf-8") as f:
+    f.write(json.dumps({"t": NOW - 600, "dir": "in", "call": "W7XYZ", "id": "5", "text": "acked one", "via": "rf",
+                        "to": "W7TST", "acked_as": "W7TST"}) + "\n")
+    f.write(json.dumps({"t": NOW - 500, "dir": "in", "call": "W7XYZ", "id": "6", "text": "not acked one", "via": "rf",
+                        "to": "W7TST", "noack": True}) + "\n")
+b, out = box(logdir=BARE_LOG, state=os.path.join(tmp, "bare-state.json"))
+b.ensure_numbers()
+n0 = len(out.lines())
+b.cmd_read(2)
+check("a message to the bare call that was acknowledged says so", new_lines(out, n0)[-1], "To W7TST. Acknowledged by this station.")
+n0 = len(out.lines())
+b.cmd_read(1)
+check("one that was not keeps not answered", new_lines(out, n0)[-1], "To W7TST. Not answered by this station.")
+
 # ---------------------------------------------------------------- what holds for everything above
 check("the stand-in got only status, state and send", sorted({x.split(" ")[0] for x in every} - {"status", "state", "send"}), [])
 check("and every kind came", sorted({x.split(" ")[0] for x in every}), ["send", "state", "status"])

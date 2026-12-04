@@ -110,7 +110,8 @@ class History:
             return None
         if e["dir"] == "in":
             entry = {"t": e["t"], "dir": "in", "call": call, "id": e.get("id"), "to": str(e.get("to", "")).upper(),
-                     "text": e.get("text", ""), "via": e.get("via", "rf"), "noack": bool(e.get("noack"))}
+                     "text": e.get("text", ""), "via": e.get("via", "rf"), "noack": bool(e.get("noack")),
+                     "acked_as": str(e.get("acked_as") or "").upper()}
             self.conv.setdefault(call, []).append(entry)
             self.events.append(entry)
             return ("in", call, entry)

@@ -225,6 +225,17 @@ try:
 except ChildProcessError:
     check("F10 quits", True, True)
 
+# ack_bare_call: the history keeps acked_as beside noack. Made-up calls; no call-sign series begins with Q.
+BARE = os.path.join(tmp, "bare-messages.jsonl")
+with open(BARE, "w", encoding="utf-8") as f:
+    for e in ({"dir": "in", "call": "Q1ABC", "id": "5", "text": "acked", "via": "rf", "to": "Q0TST", "acked_as": "Q0TST"},
+              {"dir": "in", "call": "Q1ABC", "id": "6", "text": "not acked", "via": "rf", "to": "Q0TST", "noack": True}):
+        f.write(json.dumps({"t": time.time(), **e}) + "\n")
+h3 = chat.History(BARE)
+h3.poll()
+check("the history keeps acked_as beside noack", [(e.get("acked_as"), e["noack"]) for e in h3.events],
+      [("Q0TST", False), ("", True)])
+
 import shutil
 shutil.rmtree(tmp, ignore_errors=True)
 print(f"{passed} passed, {failed} failed.")
