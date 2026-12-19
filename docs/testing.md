@@ -129,7 +129,13 @@ D750_CMD_PORT=4543 D750_PTT_PORT=4542 d750 status
   then; that, on, an acknowledgement to the bare call goes from the bare call, read back from the
   bytes on the stand-in port, under every guard and within the shared caps; that every other frame,
   APRS-IS line and the login keep the station's own call; and that the digipeater never repeats
-  this station's own frame heard back or echoed. Its checks use made-up calls beginning with Q, a
+  this station's own frame heard back or echoed. With `rf = off` it starts the daemon against
+  stand-ins that fail the test when used (a serial module, a KISS server start, a CAT connection,
+  a port that records every byte) and a scripted APRS-IS, and checks that no port is made or
+  written, no KISS port or CAT line, one APRS-IS login and no beacon watcher; that the beacon, the
+  status message, messages and acknowledgements go by APRS-IS byte for byte; that transmit off holds
+  all of them; and that aprs-mail, aprs-bridge and aprschat work against its real socket. The same
+  stand-ins with rf on show the port tried, so they have teeth. Its checks use made-up calls beginning with Q, a
   series no station holds. There is no TNC simulator: `tests/d750-sim.py` answers CAT only, so stand-ins inside
   the test take the place of the serial port, the air and APRS-IS, and a clock that the test moves
   takes the place of the wall clock, so nothing waits. Every settings, state, log and socket path is
@@ -164,7 +170,10 @@ D750_CMD_PORT=4543 D750_PTT_PORT=4542 d750 status
   read back from its file after a restart, 429 at once while a send is in hand, the "may be queued"
   and "cannot reach the engine" wordings, the cleaning of text from the air, that the passcode, the
   key and a traceback never leave it, the listening address refusals and the bind retry, and the
-  setup script against a stand-in systemctl. Nothing reaches past loopback.
+  setup script against a stand-in systemctl. Nothing reaches past loopback. Its public-name check
+  reads names from `tests/private-names.txt`, a local file git ignores, one a line, and looks for
+  each in the project's APRS files, ignoring case, as written and with `. - , :` and spaces taken
+  out. Without the file it says "Skipped: no private-names list here." and passes.
 - `python3 -I tests/output-rules-test.py`: every line the `d750` verbs print, checked against the
   project's written output rules. It runs a fixed list of verbs, with the test bed from
   `tests/test-env.sh` running first, and uses the `d750` in the project's top folder, never the one

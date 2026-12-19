@@ -821,9 +821,18 @@ if root:
     check("as root it refuses", setup("go", user=False), (1, ["Fail: run this as the station's own user, not as root."]))
 
 # ---------------------------------------------------------------- no machine name and no home address
-# This repository is public. The four words are built from pieces, so this file passes its own check.
-HOME_NET = "10.10" + ".86."
-PRIVATE = ["rav" + "en", "mag" + "pie", HOME_NET + "211", HOME_NET + "212"]
+# This repository is public, and it holds no private name in any form. The names live in a local file that git
+# ignores, tests/private-names.txt, one a line. Each is looked for in every file below, ignoring case, as written
+# and again with . - , : and spaces taken out of both, so a name written another way is found too. A failure
+# names only the file and the line. Without the file, as on GitHub, the check is skipped and says so.
+PRIVATE_LIST = os.path.join(TOP, "tests", "private-names.txt")
+SEPARATORS = str.maketrans("", "", ".-,: ")
+
+
+def squeeze(text):
+    return text.lower().translate(SEPARATORS)
+
+
 MINE = ["aprs-bridge.py", "aprs-bridge", "aprs-bridge-setup", "config/aprs-bridge.service.example",
         "docs/aprs-bridge.md", "tests/aprs-bridge-test.py", "aprs-mail.py", "CHANGELOG.md", "docs/README.md",
         "docs/aprs-mail.md", "docs/repository-map.md", "docs/testing.md", ".github/workflows/tests.yml",
@@ -831,10 +840,16 @@ MINE = ["aprs-bridge.py", "aprs-bridge", "aprs-bridge-setup", "config/aprs-bridg
         "d750-aprs.py", "aprschat.py", "config/aprs.conf.example", "docs/aprs.md", "docs/settings.md",
         "tests/d750-aprs-test.py", "tests/aprs-mail-test.py", "tests/aprschat-test.py"]
 found = []
-for name in MINE:
-    text = real_open(os.path.join(TOP, name), encoding="utf-8").read().lower()
-    found += [f"{name}: {word}" for word in PRIVATE if word in text]
-check("no machine name and no home address in any file of the bridge's", found, [])
+if os.path.exists(PRIVATE_LIST):
+    terms = [t.strip().lower() for t in real_open(PRIVATE_LIST, encoding="utf-8-sig").read().splitlines() if t.strip()]
+    squeezed = [squeeze(t) for t in terms if squeeze(t)]
+    for name in MINE:
+        for number, line in enumerate(real_open(os.path.join(TOP, name), encoding="utf-8").read().lower().splitlines(), 1):
+            if any(t in line for t in terms) or any(t in squeeze(line) for t in squeezed):
+                found.append(f"{name}: line {number}")
+    check("no private name in any file of the bridge's", found, [])
+else:
+    print("Skipped: no private-names list here.")
 
 # ---------------------------------------------------------------- what holds for everything above
 check("the stand-in got only state, status and send", sorted({x.split(" ")[0] for x in every} - {"state", "status", "send"}), [])

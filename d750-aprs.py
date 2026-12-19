@@ -7,6 +7,10 @@ APRS messages, and shares the TNC with other programs on KISS TCP.
 Nothing transmits until transmitting is switched on. With it off, beacons,
 acknowledgements, messages and frames from KISS clients are all held back.
 
+With rf = off it leaves the radio alone and works over APRS-IS only: it never
+opens the TNC port, shares no KISS, never digipeats and sends nothing on the
+air, while the beacon, the status message and messages go by APRS-IS.
+
 As an iGate (igate = rx) it also passes what the radio hears to APRS-IS, by
 the usual rules, and never transmits anything from the internet on the air.
 Through the same login it sends this station's own messages and
@@ -174,6 +178,8 @@ DEFAULTS = {
     "lon": "",
     "symbol": "/-",
     "comment": "",
+    "beacon_freq": "",
+    "rf": "on",
     "path": "WIDE1-1,WIDE2-1",
     "interval": "30",
     "transmit": "off",
@@ -207,20 +213,54 @@ DEFAULTS = {
 # ---------------------------------------------------------------- settings
 
 
+RF_LINE = re.compile(r"rf\s*[=:]\s*(.*)", re.IGNORECASE)
+
+
+def _conf_lines(path):
+    """(line number, text without its comment) for each line of the settings file that holds anything. utf-8-sig,
+    so a byte-order mark on the first line is not part of the first key."""
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8-sig") as f:
+        return [(n, t) for n, t in ((n, line.split("#", 1)[0].strip()) for n, line in enumerate(f, 1)) if t]
+
+
 def load_conf(path=CONF):
+    """The settings: key = value, a # starts a comment. rf alone is read however it is written, RF or rf, with =
+    or :, since a wrong form must never leave the radio's TNC opened by mistake; conf_notes says so in the log."""
     conf = dict(DEFAULTS)
-    if os.path.exists(path):
-        for line in open(path, encoding="utf-8"):
-            line = line.split("#", 1)[0].strip()
-            if "=" in line:
-                k, v = line.split("=", 1)
-                conf[k.strip()] = v.strip()
+    for _, line in _conf_lines(path):
+        if "=" in line:
+            k, v = line.split("=", 1)
+            conf[k.strip()] = v.strip()
+        m = RF_LINE.fullmatch(line)
+        if m:
+            conf["rf"] = m.group(1).strip()
     return conf
+
+
+def conf_notes(path=CONF):
+    """A line for the log for each line of the settings file that is not a known key = value: ignored, or, for
+    rf, read anyway and how it should be written."""
+    notes = []
+    for n, line in _conf_lines(path):
+        m = RF_LINE.fullmatch(line)
+        key = line.split("=", 1)[0].strip() if "=" in line else None
+        if key in DEFAULTS:
+            continue
+        if m:
+            notes.append(f"aprs.conf line {n}: read as rf = {no_controls(m.group(1).strip())[:20] or 'nothing'}. "
+                         f"Write it as rf = value.")
+        elif key is None:
+            notes.append(f"aprs.conf line {n} is not key = value, so it is ignored.")
+        else:
+            notes.append(f"aprs.conf line {n}: unknown setting {no_controls(key)[:20]}, ignored.")
+    return notes
 
 
 def set_conf(key, value, path=CONF):
     """Change one key in the settings file, keeping its comments and order."""
-    lines = open(path, encoding="utf-8").read().splitlines() if os.path.exists(path) else []
+    lines = open(path, encoding="utf-8-sig").read().splitlines() if os.path.exists(path) else []
     done = False
     for i, line in enumerate(lines):
         if re.match(rf"^\s*{re.escape(key)}\s*=", line):
@@ -835,10 +875,27 @@ def lon_text(lon):
     return f"{d:03d}{m:05.2f}{h}"
 
 
+def freq_text(value):
+    """A frequency for the start of a beacon comment, as APRS 1.2 (chapter 19) writes it: FFF.FFFMHz, ten
+    bytes, MHz in mixed case. From 100 to 999.999 MHz only, since the format has three digits before the
+    point. None for an empty value or anything else; never raises."""
+    text = (value or "").strip()
+    if not re.fullmatch(r"[1-9][0-9]{2}(?:\.[0-9]{1,3})?", text):     # no leading zero: 099.5 is refused
+        return None
+    mhz = float(text)
+    if not 100 <= mhz < 1000:
+        return None
+    return f"{mhz:07.3f}MHz"
+
+
 def beacon_info(conf):
     lat, lon = float(conf["lat"]), float(conf["lon"])
     sym = conf["symbol"] if len(conf["symbol"]) == 2 else "/-"
-    return f"={lat_text(lat)}{sym[0]}{lon_text(lon)}{sym[1]}{conf['comment']}"[:80]
+    comment = conf["comment"]
+    freq = freq_text(conf.get("beacon_freq", ""))
+    if freq:
+        comment = f"{freq} {comment}" if comment else freq
+    return f"={lat_text(lat)}{sym[0]}{lon_text(lon)}{sym[1]}{comment}"[:80]
 
 
 def message_parts(text, limit=67):
@@ -884,7 +941,11 @@ class Daemon:
         # Acknowledge a numbered message to the bare call too, from the bare call. Read once, at the start.
         self.ack_bare_call_word = conf.get("ack_bare_call", DEFAULTS["ack_bare_call"])
         self.ack_bare_call = self.ack_bare_call_word.strip().lower() == "on"     # any word but on means off
-        self.own_sent = {}             # frame key -> monotonic time, for every frame sent in the last OWN_KEEP
+        # rf = off: APRS-IS only. The TNC port is never opened, and nothing goes on the air. Read once, at the
+        # start. Any word but on means off, so a mistyped word leaves the radio alone.
+        self.rf_word = conf.get("rf", DEFAULTS["rf"])
+        self.rf = self.rf_word.strip().lower() == "on"
+        self.own_sent = {}            # frame key -> monotonic time, for every frame sent in the last OWN_KEEP
         self.kiss = KissReader()
         self.clients = set()
         self.serial = None
@@ -929,7 +990,7 @@ class Daemon:
         self.deaf_said = False
         self.carried_said = False
         self.last_cycle = float(self.state.get("last_power_cycle", 0.0))
-        self.digi = conf["digi"].lower() if conf["digi"].lower() in DIGI_WORDS else "off"
+        self.digi = conf["digi"].lower() if conf["digi"].lower() in DIGI_WORDS and self.rf else "off"
         self.digi_aliases = [a.strip() for a in conf["digi_aliases"].replace(",", " ").split() if a.strip()]
         self.repeated = 0
         self.heard_keys = {}           # packet key -> when first heard, for the duplicate check
@@ -1092,7 +1153,11 @@ class Daemon:
     # -- sending
     def send_frame(self, info, path=None, why="", *, source=None):
         """One frame on the air, from the station's call. Only _ack passes source, and only the bare call, worked
-        out from the settings; any other source is refused. Every frame sent is remembered for OWN_KEEP seconds."""
+        out from the settings; any other source is refused. Every frame sent is remembered for OWN_KEEP seconds.
+        With rf off nothing goes, whatever else is set."""
+        if not self.rf:
+            self.say(f"Not sent on the air, rf is off: {why or info[:40]}")
+            return False
         if not self.transmit:
             self.say(f"Held back, transmitting is off: {why or info[:40]}")
             return False
@@ -1129,6 +1194,9 @@ class Daemon:
         if not self.home:
             self.say("No beacon: the home position is not set. Set lat and lon in aprs.conf.")
             return
+        if not self.rf:
+            self._is_beacon()
+            return
         if self.send_frame(beacon_info(self.conf), why="the home beacon"):
             self.last_beacon = time.time()
             self.state["last_beacon"] = self.last_beacon
@@ -1141,6 +1209,25 @@ class Daemon:
                 # Watch APRS-IS for the beacon gated from the air; the radio never hears its own.
                 token = self.beacon_watch = time.time()
                 self._later(BEACON_WAIT, self._beacon_check, token)
+
+    def _is_beacon(self):
+        """The beacon with rf off: straight to APRS-IS, under the same transmit switch as everything else of the
+        station's own. True when it went."""
+        if not self.transmit:
+            self.say("Held back, transmitting is off: the beacon to APRS-IS")
+            return False
+        if not self.is_writer:
+            self.say("No beacon: rf is off and APRS-IS is not connected.")
+            return False
+        if not self._is_send(self._direct_beacon()):
+            self.say("No beacon: the APRS-IS write failed.")
+            return False
+        self.last_beacon = time.time()
+        self.state["last_beacon"] = self.last_beacon
+        self._save_state()
+        self.say(f"Beacon sent to APRS-IS: {self.call} at home.")
+        self.push("beacon", "beacon sent to APRS-IS")
+        return True
 
     def msg_event(self, **event):
         """One line in the message history that aprschat reads: time, direction, call, and what happened."""
@@ -1155,7 +1242,7 @@ class Daemon:
         if not text:
             return False
         info = ">" + text
-        sent = self.send_frame(info, why="the status message")
+        sent = self.send_frame(info, why="the status message") if self.rf else False
         if self.is_writer and self.transmit:          # transmit off holds back the APRS-IS copy too
             sent = self._is_send(f"{self.call}>{self.conf['tocall']},TCPIP*:{info}") or sent
         if sent:
@@ -1228,7 +1315,7 @@ class Daemon:
             msgid = str(num)
             group = group or msgid
             self.outbox[msgid] = {"to": call, "text": part, "group": group, "part": n, "parts": len(parts),
-                                  "tries": 0, "path": "rf", "is_tries": 0, "next": now, "queued": now, "last_rf": 0.0}
+                                  "tries": 0, "path": "rf" if self.rf else "is", "is_tries": 0, "next": now, "queued": now, "last_rf": 0.0}
             self.cap_times.append(now)
             self.cap_mono.append(mono)
             ids.append(msgid)
@@ -1318,6 +1405,8 @@ class Daemon:
             sent = self.send_frame(info, why=f"the acknowledgement to {to}", source=source)
         if sent:
             return True, None
+        if not self.rf:
+            return False, "rf is off"
         if not self.transmit:
             return False, "transmitting is off"
         return False, "the TNC is not connected" if not self.serial else "not a source this station sends from"
@@ -1484,7 +1573,8 @@ class Daemon:
         self.heard_keys.setdefault(key, now)
         self._own_prune()
         own = key in self.own_sent         # a frame this station sent, heard back or echoed, whatever its source
-        if self.digi == "off" or seen or own or key[0] == self.call.upper() or not (self.transmit and self.serial):
+        if (self.digi == "off" or not self.rf or seen or own or key[0] == self.call.upper()
+                or not (self.transmit and self.serial)):
             return None
         out = digi_frame(frame, self.call, self.digi, self.digi_aliases, int(self.conf["digi_max_hops"]))
         if not out:
@@ -1508,7 +1598,7 @@ class Daemon:
                 self.digi_limit_said = True
             return False
         self.digi_limit_said = False
-        if not (self.transmit and self.serial):
+        if not (self.rf and self.transmit and self.serial):
             return False
         self.serial.write(kiss_encode(frame))
         self.digi_times.append(now)
@@ -1520,6 +1610,8 @@ class Daemon:
         return True
 
     def _digi_state(self):
+        if not self.rf:
+            return "Digipeater off: rf is off."
         if self.digi == "off":
             return "Digipeater off."
         tail = "" if self.transmit else ", but transmitting is off, so it repeats nothing"
@@ -1584,7 +1676,7 @@ class Daemon:
 
     def _check_beacon(self, reason):
         """One beacon, watched on APRS-IS. An iGate carrying it is good news; none carrying it is usual here."""
-        if self.conf["restart_check"].lower() not in ("on", "yes"):
+        if not self.rf or self.conf["restart_check"].lower() not in ("on", "yes"):
             return
         if not (self.transmit and self.serial and self.watch_up and self.home):
             self.say(f"No check beacon after {reason}: transmitting is off, the TNC is not connected, "
@@ -1617,7 +1709,10 @@ class Daemon:
         self.notify("alerts", f"TM-D750 has heard nothing since {when}", f"{mins} min since it restarted. Check the radio.", 4)
 
     def _cat(self, line):
-        """One Kenwood command through d750d's command port; its answer, or "" when d750d does not answer."""
+        """One Kenwood command through d750d's command port; its answer, or "" when d750d does not answer.
+        With rf off nothing is sent: the radio's TNC belongs to another program then."""
+        if not self.rf:
+            return ""
         try:
             with socket.create_connection(("127.0.0.1", 4533), 3) as c:
                 c.sendall((line + "\n").encode())
@@ -1629,7 +1724,10 @@ class Daemon:
         asyncio.get_running_loop().call_later(delay, fn, *args)
 
     def _reset_tnc(self):
-        """Out of KISS and back in by CAT, then the KISS settings again: what brought sending back."""
+        """Out of KISS and back in by CAT, then the KISS settings again: what brought sending back. Never with
+        rf off."""
+        if not self.rf:
+            return False
         off, on = self._cat("TN 0,1"), self._cat("TN 2,1")
         if self.serial:
             try:
@@ -1776,7 +1874,8 @@ class Daemon:
         host, _, port = self.conf["aprsis_server"].rpartition(":")
         passcode = self.conf["aprsis_pass"].strip()
         if not passcode:
-            self.say("The iGate is on, but aprsis_pass is not set in aprs.conf, so nothing is gated.")
+            self.say("The iGate is on, but aprsis_pass is not set in aprs.conf, so nothing is gated." if self.rf else
+                     "RF is off and aprsis_pass is not set in aprs.conf, so the station is not on APRS-IS at all.")
             return
         wait = 10
         while True:
@@ -1800,7 +1899,8 @@ class Daemon:
                     if not text.startswith("# logresp"):
                         continue
                     if " verified" not in text:
-                        self._is_say("APRS-IS did not verify the passcode, so nothing is gated. Check aprsis_pass.")
+                        self._is_say("APRS-IS did not verify the passcode, so nothing is gated. Check aprsis_pass." if self.rf
+                                     else "APRS-IS did not verify the passcode, so nothing is sent there. Check aprsis_pass.")
                         writer.close()
                         await asyncio.sleep(1800)
                         break
@@ -1808,7 +1908,8 @@ class Daemon:
                     self.is_writer = writer
                     self.is_problem = None
                     wait = 10
-                    self.say(f"iGate on: passing what the radio hears to APRS-IS, server {self.is_server}.")
+                    self.say(f"iGate on: passing what the radio hears to APRS-IS, server {self.is_server}." if self.rf
+                             else f"On APRS-IS, server {self.is_server}: the beacon and messages go this way.")
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -1831,13 +1932,18 @@ class Daemon:
             self.say(LOCKED_WORDS)
             raise SystemExit(1)
         self._load_outbox()
+        if not self.rf:
+            await self._run_is_only()
+            return
         import serial
         self.started, self.started_mono = time.time(), self.mono()
         self.tnc_down_since = self.started_mono
         self.say(f"d750-aprs for {self.call} starting. Transmitting is {'on' if self.transmit else 'off'}.")
+        self._conf_check()
         self.say(f"Auto ack is {'on' if self.auto_ack else 'off'}: aprs.conf says auto_ack = {self.auto_ack_word.strip()[:20] or 'nothing'}.")
         self.say(f"Ack to the bare call is {'on' if self.ack_bare_call else 'off'}: aprs.conf says ack_bare_call = "
                  f"{self.ack_bare_call_word.strip()[:20] or 'nothing'}.")
+        self._freq_check()
         if self.outbox:
             self.say(f"{len(self.outbox)} messages waiting from before the start; none goes out in the first "
                      f"{START_HOLD} seconds.")
@@ -1929,6 +2035,45 @@ class Daemon:
             self.say("Lost the TNC port: the radio was switched off, or restarted. Trying again in 10 seconds.")
             await asyncio.sleep(10)
 
+    def _conf_check(self):
+        """Said at every start: any line of aprs.conf that is not a known setting, then rf as read."""
+        try:
+            for note in conf_notes(CONF):
+                self.say(note)
+        except (OSError, UnicodeDecodeError) as e:
+            self.say(f"aprs.conf could not be read for its notes: {type(e).__name__}.")
+        if self.rf:
+            self.say(f"RF is on: aprs.conf says rf = {no_controls(self.rf_word.strip())[:20] or 'nothing'}. "
+                     f"The TNC port is used.")
+
+    def _freq_check(self):
+        """Say once, at the start, when beacon_freq is set but is not a frequency the beacon can carry."""
+        word = self.conf.get("beacon_freq", "").strip()
+        if word and not freq_text(word):
+            self.say(f"beacon_freq is not a frequency from 100 to 999.999 MHz, so the beacon carries none: "
+                     f"{no_controls(word)[:20]}.")
+
+    async def _run_is_only(self):
+        """rf = off: the control socket, the timers and the APRS-IS link, and nothing else. The TNC port is never
+        opened, no KISS port is shared, no CAT line goes to d750d, and nothing goes on the air."""
+        self.started, self.started_mono = time.time(), self.mono()
+        self.say(f"d750-aprs for {self.call} starting. Transmitting is {'on' if self.transmit else 'off'}.")
+        self._conf_check()
+        self.say(f"RF is off: aprs.conf says rf = {no_controls(self.rf_word.strip())[:20] or 'nothing'}. APRS-IS only: "
+                 f"the TNC port is never opened and nothing goes on the air.")
+        self.say(f"Auto ack is {'on' if self.auto_ack else 'off'}: aprs.conf says auto_ack = {self.auto_ack_word.strip()[:20] or 'nothing'}.")
+        self.say(f"Ack to the bare call is {'on' if self.ack_bare_call else 'off'}: aprs.conf says ack_bare_call = "
+                 f"{self.ack_bare_call_word.strip()[:20] or 'nothing'}.")
+        self._freq_check()
+        if self.outbox:
+            self.say(f"{len(self.outbox)} messages waiting from before the start; none goes out in the first "
+                     f"{START_HOLD} seconds.")
+        await self._start_servers()
+        loop = asyncio.get_running_loop()
+        loop.create_task(self._timers())
+        self.igate_start()             # the APRS-IS link is the only path, whatever igate says
+        await loop.create_future()     # runs until stopped
+
     async def _sleep(self, seconds):
         await asyncio.sleep(seconds)
 
@@ -1964,7 +2109,10 @@ class Daemon:
         now = time.time()
         if now - beat[0] >= HEARTBEAT:
             beat[0] = now
-            if self.serial:
+            if not self.rf:
+                for what in ("tnc", "heard"):
+                    self.push(what, "rf off, APRS-IS only")
+            elif self.serial:
                 self.push("tnc", f"TNC connected, {self.heard} heard")
             elif self.radio_off():
                 # Switched off, at night say: the radio's monitors stay up and say so, instead of alarming.
@@ -1973,8 +2121,9 @@ class Daemon:
                     self.push(what, off)
             if self.is_writer:
                 self.push("igate", f"server {self.is_server}, {self.gated} gated")
-        if self.transmit and self.home and self.serial:
+        if self.transmit and self.home and (self.serial if self.rf else self.is_writer):
             # Due by the kept time of the last beacon; 20 seconds after a start to let the TNC settle.
+            # With rf off the beacon and the status message go by APRS-IS, once the link is up.
             if now - self.last_beacon >= interval and now - self.started > 20:
                 self.beacon()
             every = max(30, int(self.conf["status_interval"] or 360)) * 60
@@ -2030,6 +2179,10 @@ class Daemon:
             m = self.outbox.get(msgid)
             if m is None or now < m["next"]:
                 continue
+            if m["path"] == "rf" and not self.rf:
+                m["path"], m["next"] = "is", now          # from before rf was turned off: APRS-IS only now
+                self._save_outbox()
+                self.say(f"Message to {m['to']} goes by APRS-IS now: rf is off")
             if m["path"] == "rf":
                 if m["tries"] >= RF_TRIES or tnc_gone:
                     m["path"], m["next"] = "is", now      # never back to the radio
@@ -2058,7 +2211,7 @@ class Daemon:
 
     def _try_rf(self, msgid, m, now, mono):
         # The try is counted and saved first, then the frame goes, so a crash never repeats a try.
-        if not self.transmit:
+        if not (self.transmit and self.rf):
             return
         m["tries"] += 1
         m["last_rf"], m["next"] = now, now + RF_WAITS[m["tries"] - 1]
@@ -2113,9 +2266,9 @@ class Daemon:
     def state_words(self):
         """The read-only state for programs such as aprs-mail: changes nothing, sends nothing."""
         now, mono = self.clock(), self.mono()
-        return {"capability": 1, "version": VERSION, "tnc": bool(self.serial), "transmit": self.transmit,
+        return {"capability": 1, "version": VERSION, "tnc": bool(self.serial), "rf": self.rf, "transmit": self.transmit,
                 "auto_ack": self.auto_ack,
-                "igate": "connected" if self.is_writer else ("waiting" if self.igate else "off"),
+                "igate": "connected" if self.is_writer else ("waiting" if self.igate or not self.rf else "off"),
                 "clock_ok": now > self.clock_floor, "starting": mono - self.started_mono < START_HOLD,
                 "waiting": len(self.outbox),
                 "sent_last_hour": max(sum(1 for t in self.cap_times if now - t < HOUR),
@@ -2123,7 +2276,8 @@ class Daemon:
                 "cap": MSG_CAP}
 
     async def _start_servers(self):
-        for spec in self.conf["kiss_listen"].split():
+        # With rf off there is no TNC to share: no KISS port is opened, so none is held from another program.
+        for spec in (self.conf["kiss_listen"].split() if self.rf else []):
             host, _, port = spec.rpartition(":")
             try:
                 await asyncio.start_server(self._kiss_client, host, int(port))
@@ -2144,6 +2298,9 @@ class Daemon:
             self.clients.discard(w)
 
     async def _kiss_client(self, reader, writer):
+        if not self.rf:                    # never reached, since no KISS port is opened with rf off; a second guard
+            writer.close()
+            return
         peer = writer.get_extra_info("peername")
         who = f"{peer[0]}" if peer else "a client"
         self.clients.add(writer)
@@ -2183,11 +2340,18 @@ class Daemon:
         reply = "Unknown command."
         if cmd == "status":
             up = int((time.time() - self.started) / 60)
-            reply = (f"{self.call}: TNC {'connected' if self.serial else 'not connected'}, transmitting "
+            if not self.rf:
+                reply = (f"{self.call}: TNC not used, rf is off, transmitting {'on' if self.transmit else 'off'}, "
+                         f"up {up} minute{'' if up == 1 else 's'}, {len(self.outbox)} messages waiting. "
+                         + (f"APRS-IS only, server {self.is_server}." if self.is_writer else
+                            "APRS-IS only, not connected to APRS-IS."))
+            else:
+                reply = (f"{self.call}: TNC {'connected' if self.serial else 'not connected'}, transmitting "
                      f"{'on' if self.transmit else 'off'}, {self.heard} packet{'' if self.heard == 1 else 's'} heard in {up} minute{'' if up == 1 else 's'} from {self.bytes_in} bytes, "
                      f"{len(self.clients)} KISS programs, {len(self.outbox)} messages waiting. "
                      + (f"iGate on, server {self.is_server}, {self.gated} gated." if self.is_writer else
-                        "iGate on, not connected to APRS-IS." if self.igate else "iGate off.")
+                        "iGate on, not connected to APRS-IS." if self.igate else "iGate off."))
+            reply = (reply
                      + " " + self._digi_state()
                      + f" Auto ack {'on' if self.auto_ack else 'off'}.")
         elif cmd == "state":
@@ -2198,13 +2362,17 @@ class Daemon:
         elif cmd == "announce":
             reply = "Status sent." if self.announce("by hand") else "No status sent: set status in aprs.conf, and transmit must be on."
         elif cmd == "digi":
-            if rest in DIGI_WORDS:
+            if rest in DIGI_WORDS and self.rf:
                 self.digi = rest
                 for h in self.digi_pending.values():
                     h.cancel()
                 self.digi_pending = {}
                 self.say(self._digi_state())
             reply = self._digi_state()
+        elif cmd == "igate" and not self.rf:
+            self.igate = rest == "on"
+            reply = ("RF is off, so nothing is heard and nothing is gated. The APRS-IS link stays up: "
+                     "it carries the beacon and messages.")
         elif cmd == "igate":
             self.igate = rest == "on"
             if self.igate:
@@ -2250,6 +2418,7 @@ USAGE = """d750-aprs: APRS through the TM-D750's TNC in KISS mode.
   d750-aprs digi off|fillin|wide   repeat APRS packets: fillin for WIDE1-1 and our call, wide also WIDEn-N
   d750-aprs send CALL TEXT     send an APRS message, retried until acknowledged; refused with transmit off
   d750-aprs state              the daemon's state as one JSON line, for programs; changes nothing
+With rf = off in aprs.conf it works over APRS-IS only and never opens the TNC port.
 Settings: ~/.config/d750ctrl/aprs.conf. Logs: ~/.local/share/d750ctrl/log/aprs-DATE.txt."""
 
 

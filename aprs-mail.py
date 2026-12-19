@@ -628,10 +628,12 @@ class Mailbox:
             return 1
         self.write("Engine running.")
         self.write("Transmit on." if "transmitting on" in s else "Transmit off.")
-        self.write("Radio path: TNC not connected." if "TNC not connected" in s else
+        self.write("Radio path: off, APRS-IS only." if "rf is off" in s else
+                   "Radio path: TNC not connected." if "TNC not connected" in s else
                    "Radio path: TNC connected." if "TNC connected" in s else "Radio path: unknown.")
-        self.write("Internet path: connected." if "iGate on, server" in s else
-                   "Internet path: not connected." if "iGate on, not connected" in s else
+        self.write("Internet path: connected." if "iGate on, server" in s or "APRS-IS only, server" in s else
+                   "Internet path: not connected." if "iGate on, not connected" in s
+                   or "APRS-IS only, not connected" in s else
                    "Internet path: off." if "iGate off" in s else "Internet path: unknown.")
         m = re.search(r"(\d+) messages? waiting", s)
         self.write(f"Outgoing waiting: {m.group(1)}." if m else "Outgoing waiting: unknown.")

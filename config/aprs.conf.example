@@ -2,6 +2,10 @@
 
 # Your call sign with the SSID this station beacons as.
 call = N0CALL-2
+# on uses the radio's TNC. off is APRS-IS only, for when another program owns the TNC: the port is
+# never opened, no KISS, no digipeater, nothing on the air; the beacon and messages go by APRS-IS
+# (needs aprsis_pass). Any word but on is off. Change it here, then restart the daemon.
+rf = on
 # The TNC's serial port, from config/60-d750ctrl.rules. KISS comes out here with radio menu 983 on
 # USB (Main Unit) and the TNC in KISS mode.
 tnc = /dev/d750-tnc
@@ -14,6 +18,9 @@ lon =
 # APRS symbol, table then code: /- is a house.
 symbol = /-
 comment = home station
+# A frequency in MHz, 100 to 999.999, put first in the comment as FFF.FFFMHz (APRS 1.2). Empty puts none.
+# For example: beacon_freq = 223.400
+beacon_freq =
 # Digipeater path, and minutes between beacons.
 path = WIDE1-1,WIDE2-1
 interval = 30

@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- New in d750-aprs: the setting `rf`, `on` by default; on, nothing changes. `rf = off` is APRS-IS
+  only, for when another program owns the radio's TNC, such as a packet BBS on a simplex frequency.
+  The TNC port is never opened, no KISS port is shared, no TNC reset goes through d750d, the
+  digipeater stays off and nothing goes on the air; each sending path refuses on its own. Over
+  APRS-IS the station keeps its beacon, its status message, messages in and out, acknowledgements,
+  the message log and the ntfy notices. The APRS-IS login stays up whatever `igate` says. Transmit
+  off still stops every APRS-IS line of the station's own. Any word but `on` is off. `status` says
+  "TNC not used, rf is off"; `state` gains `"rf"`, capability still 1; aprs-mail's status says
+  "Radio path: off, APRS-IS only."
+- New in d750-aprs: the setting `beacon_freq`, empty by default. A frequency from 100 to 999.999
+  MHz goes first in the beacon's comment as `FFF.FFFMHz` and a space, the APRS 1.2 format
+  (chapter 19 of draft c, November 2024). With `symbol = /B`, "BBS or PBBS", the beacon can say
+  where to find a BBS. Works with rf on too.
+- d750-aprs reads `aprs.conf` with a byte-order mark allowed, reads `rf` however it is written (`RF`,
+  or with `:`), and at every start says "RF is on" or "RF is off" with the word read, and a line for
+  each line of the file that is not a known setting. `beacon_freq` refuses a leading zero.
+- Tests: the public-name check holds no private name. It reads them from a local file that git
+  ignores, `tests/private-names.txt`, and looks for each in every checked file, ignoring case, as
+  written and again with `. - , :` and spaces taken out. A failure names only the file and the line.
+  Without the file, as on GitHub, it says "Skipped: no private-names list here."
+
 - New in d750-aprs: the setting `ack_bare_call`, off by default and off in
   `config/aprs.conf.example`. Off, nothing changes. On, every copy of a numbered message to the bare
   call (the station's call without its SSID) is acknowledged from the bare call, the address the

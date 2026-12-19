@@ -129,6 +129,9 @@ subcommands `transmit`, `digi` and `igate` change their own lines for you.
 - `symbol`: the APRS symbol, table character then code. `/-` is a house. Default: `/-`.
 - `comment`: text added to the beacon. The whole beacon is cut at 80 characters. Default: empty. The
   example file says `home station`.
+- `beacon_freq`: a frequency in MHz, from 100 to 999.999 with no leading zero, put first in the beacon's comment as
+  `FFF.FFFMHz` and a space, the APRS 1.2 format. Default: empty, which puts none. Example:
+  `beacon_freq = 223.400`. A value that is not such a frequency is left out, and the start says so.
 - `path`: the digipeater path the station uses. Default: `WIDE1-1,WIDE2-1`.
 - `interval`: minutes between beacons. Not less than 10. Default: `30`.
 - `tocall`: the destination name in every packet the station sends. It is not in the example file.
@@ -155,6 +158,17 @@ subcommands `transmit`, `digi` and `igate` change their own lines for you.
   start. Default: `off`; off, nothing changes. `auto_ack off` or transmit off stop these
   acknowledgements too. Change it by editing this file and restarting the daemon; there is no
   command for it.
+
+### The radio side
+
+- `rf`: `on` uses the radio's TNC, as always. `off` is APRS-IS only: the TNC port is never opened,
+  no KISS port is shared, no TNC reset is sent through d750d, nothing is digipeated and
+  nothing goes on the air. The beacon, the status message and messages go by APRS-IS, which needs
+  `aprsis_pass`; the link stays up whatever `igate` says. Any word but `on` is off, and the log
+  says which word it read at the start, "RF is on" or "RF is off". `RF = off` and `rf: off` are
+  read as `rf = off` too, with a line in the log, so a slip never leaves the TNC opened by mistake.
+  Any other line that is not a known setting gets a line in the log at the start. Default: `on`. Change it by editing this file and
+  restarting the daemon; there is no command for it. See [d750-aprs](aprs.md), "APRS-IS only".
 
 ### KISS programs and the TNC
 

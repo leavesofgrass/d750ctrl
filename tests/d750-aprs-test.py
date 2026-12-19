@@ -1621,6 +1621,405 @@ for g in (bare_acked_from_bare_call, bare_transmit_off, bare_auto_ack_off, bare_
           bare_no_number, bare_other_ssid, bare_by_internet, bare_refused_senders, bare_line_and_event, bare_no_leak,
           bare_socket_off, bare_own_check, bare_no_ssid, bare_off_by_default, bare_never_digipeated, bare_write_raises):
     group(g)
+
+# ---------------------------------------------------------------- rf = off: APRS-IS only
+# The radio's TNC belongs to another program then. Stand-ins that fail the test when used: a serial module whose
+# Serial records and refuses, a port that records every byte, a KISS server start that records, a CAT connection
+# that records. A scripted stand-in takes the place of APRS-IS; nothing reaches a real server.
+import io
+import socket as socket_mod
+import types
+
+
+class Trap:
+    """A port that should never be written with rf off: it records every byte, and the checks want none."""
+
+    def __init__(self):
+        self.sent = []
+
+    def write(self, b):
+        self.sent.append(b)
+
+
+aprs.PUSH_FILES = {w: os.path.join(SAFE, f"push-{w}") for w in ("tnc", "igate", "heard", "beacon")}   # missing: no push
+serial_made, kiss_started, cat_tried, is_connects = [], [], [], []
+real_serial = sys.modules.get("serial")
+real_start_server, real_open_connection = aprs.asyncio.start_server, aprs.asyncio.open_connection
+real_create_connection = aprs.socket.create_connection
+
+
+class NoSerial:
+    def __init__(self, *a, **k):
+        serial_made.append("Serial")
+        raise AssertionError("the TNC port must not be opened with rf off")
+
+
+async def recorded_start_server(handler, host, port, *a, **k):
+    kiss_started.append((host, port))
+    raise OSError(98, "recorded, not opened")
+
+
+def recorded_cat(address, *a, **k):
+    """A CAT connection with rf off is a fault: recorded, and an AssertionError, which _cat does not catch (it
+    catches OSError only), so the group stops and fails."""
+    cat_tried.append(address)
+    raise AssertionError("a CAT connection was tried with rf off")
+
+
+class ISReader:
+    """APRS-IS as a script: the banner, the login answer, then lines given by the test, then nothing."""
+
+    def __init__(self, d, lines):
+        self.d, self.lines = d, list(lines)
+
+    async def readline(self):
+        if self.lines:
+            line = self.lines.pop(0)
+            if callable(line):
+                line = line()
+            return line.encode("latin-1")
+        await asyncio.Event().wait()      # quiet until the test stops the daemon
+
+
+class ISLink:
+    def __init__(self):
+        self.lines = []
+
+    def write(self, b):
+        self.lines.append(b.decode("latin-1").strip())
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def mkr(**conf):
+    """A daemon as mk makes it, with rf off and the real send_frame, and no port."""
+    d = mk(**dict(dict(rf="off"), **conf))
+    d.send_frame = aprs.Daemon.send_frame.__get__(d)
+    d.serial = None
+    return d
+
+
+def stand_ins_on(script=None, d=None):
+    sys.modules["serial"] = types.SimpleNamespace(Serial=NoSerial)
+    aprs.asyncio.start_server = recorded_start_server
+    aprs.socket.create_connection = recorded_cat
+    link = ISLink()
+
+    async def fake_open(host, port, *a, **k):
+        is_connects.append((host, port))
+        return ISReader(d, script or []), link
+    aprs.asyncio.open_connection = fake_open
+    return link
+
+
+def stand_ins_off():
+    if real_serial is None:
+        sys.modules.pop("serial", None)
+    else:
+        sys.modules["serial"] = real_serial
+    aprs.asyncio.start_server, aprs.asyncio.open_connection = real_start_server, real_open_connection
+    aprs.socket.create_connection = real_create_connection
+
+
+br = None
+
+
+def clients():
+    """aprs-bridge, and through it the mailbox and the chat, as they load themselves."""
+    global br
+    if br is None:
+        s = importlib.util.spec_from_file_location("aprsbridge_rf", os.path.join(TOP, "aprs-bridge.py"))
+        br = importlib.util.module_from_spec(s)
+        s.loader.exec_module(br)
+    return br
+
+
+def rf_words():
+    check("rf off reads as off", mkr().rf, False)
+    check("rf on reads as on", mk(rf="on").rf, True)
+    check("rf missing is on, today's behavior", mk().rf, True)
+    check("a mistyped word is off: the radio is left alone", mk(rf="of").rf, False)
+    check("rf off turns the digipeater off", mkr(digi="wide").digi, "off")
+    check("099.5 is refused: no leading zero", aprs.freq_text("099.5"), None)
+
+
+def rf_conf_forms():
+    """The forms of the rf line that must not leave the TNC opened by mistake, and the notes said at the start."""
+    d = mk()
+    path = aprs.CONF
+
+    def read(text, bom=False):
+        with open(path, "w", encoding="utf-8-sig" if bom else "utf-8") as f:
+            f.write(text)
+        return aprs.load_conf(path), aprs.conf_notes(path)
+
+    conf, notes = read("rf = off\n")
+    check("rf = off", (conf["rf"], notes), ("off", []))
+    conf, notes = read("call = Q0TST-2\nRF = off\n")
+    check("RF in capitals is read as rf", conf["rf"], "off")
+    check("and said", notes, ["aprs.conf line 2: read as rf = off. Write it as rf = value."])
+    conf, notes = read("rf: off\n")
+    check("rf with a colon is read", conf["rf"], "off")
+    check("and said", notes, ["aprs.conf line 1: read as rf = off. Write it as rf = value."])
+    conf, notes = read("Rf : off # the BBS has the TNC\n")
+    check("Rf with spaces and a comment", conf["rf"], "off")
+    conf, notes = read("rf = off\ncall = Q0TST-2\n", bom=True)
+    check("a byte-order mark before rf", (conf["rf"], notes), ("off", []))
+    conf, notes = read("call = Q0TST-2\n", bom=True)
+    check("a byte-order mark before another key", (conf["call"], "﻿call" in conf, notes), ("Q0TST-2", False, []))
+    conf, notes = read("rff = off\nnot a setting\ntransmit = on\n")
+    check("an unknown key leaves rf on, and is said", (conf["rf"], notes),
+          ("on", ["aprs.conf line 1: unknown setting rff, ignored.", "aprs.conf line 2 is not key = value, so it is ignored."]))
+    read("RF = off\n")
+    d = aprs.Daemon(aprs.load_conf(path))
+    d.lines = []
+    d.say = d.lines.append
+    d._conf_check()
+    check("the start says the note and nothing about rf on", d.lines,
+          ["aprs.conf line 1: read as rf = off. Write it as rf = value."])
+    read("rf = on\n")
+    d = aprs.Daemon(aprs.load_conf(path))
+    d.lines = []
+    d.say = d.lines.append
+    d._conf_check()
+    check("rf on is always said at the start", d.lines, ["RF is on: aprs.conf says rf = on. The TNC port is used."])
+    read("transmit = on\n", bom=True)
+    aprs.set_conf("transmit", "off", path)
+    check("set_conf keeps no mark inside the first key", open(path, encoding="utf-8").read(), "transmit = off\n")
+
+
+def rf_run():
+    """The daemon started with rf off: no port, no KISS, no CAT, no beacon watcher; one APRS-IS login, a message
+    from the internet acked by APRS-IS; then the mailbox, the bridge and the chat against its real socket."""
+    serial_made.clear(), kiss_started.clear(), cat_tried.clear(), is_connects.clear()
+    d = mkr(aprsis_pass="12345")
+    open(aprs.CONF, "w").write(f"call = {ME}\nrf = off\n")
+    aprs.SOCK = os.path.join(d.folder, "s.sock")
+
+    async def long(s):
+        await asyncio.sleep(3600)
+    d._sleep = long                       # the timer pass runs once, at the start; the test runs the rest
+
+    def message():
+        d.c.tick(aprs.START_HOLD + 1)     # past the first minute, so the ack may go
+        return f"Q1ABC>APRS,TCPIP*,qAC,T2TEST::{ME:<9}:hello by the internet{{9\r\n"
+    link = stand_ins_on(["# aprsc test\r\n", f"# logresp {ME} verified, server T2TEST\r\n", message], d)
+    got = {}
+    try:
+        async def drive():
+            task = asyncio.ensure_future(d.run())
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if any(":ack9" in x for x in link.lines):
+                    break
+            b = clients()
+            loop = asyncio.get_running_loop()
+            paths = {"sock": aprs.SOCK, "logdir": d.folder, "conf": aprs.CONF, "state": os.path.join(d.folder, "m.json")}
+            out = io.StringIO()
+            box = b.mail.Mailbox(paths, io.StringIO(""), out)
+            await loop.run_in_executor(None, box.cmd_status)
+            got["mail status"] = out.getvalue().splitlines()[:5]
+            got["mail sending"] = await loop.run_in_executor(None, box.sending_state)
+            bridge = b.Bridge(paths, b"k" * 32, "127.0.0.1", os.path.join(d.folder, "bridge.json"), log=[].append)
+            got["bridge"] = await loop.run_in_executor(None, bridge.engine)
+            b.mail.chat.SOCK = aprs.SOCK
+            got["chat words"] = await loop.run_in_executor(None, b.mail.chat.daemon_words)
+            got["chat send"] = await loop.run_in_executor(None, b.mail.chat.send, "Q1ABC", "from the chat")
+            got["mail send"] = await loop.run_in_executor(None, b.mail.ask, aprs.SOCK, "send Q1ABC from the mailbox")
+            d._outbox_pass()
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        asyncio.run(drive())
+    finally:
+        stand_ins_off()
+    check("rf off: the TNC port is never made or opened", serial_made, [])
+    check("rf off: no KISS port is opened", kiss_started, [])
+    check("rf off: no CAT line to d750d", cat_tried, [])
+    check("rf off: one APRS-IS login and no beacon watcher", is_connects, [("noam.aprs2.net", 14580)])
+    check("rf off: the login is the station's call", link.lines[0].startswith(f"user {ME} pass 12345 vers d750-aprs "), True)
+    check("rf off: the start says so", any(x.startswith("RF is off: aprs.conf says rf = off.") for x in d.lines), True)
+    check("rf off: a message from the internet is acked by APRS-IS", f"{ME}>APZ750,TCPIP*::Q1ABC    :ack9" in link.lines, True)
+    check("rf off: and is in the history", [e.get("via") for e in events(d) if e.get("dir") == "in"], ["is"])
+    check("mailbox status with rf off", got.get("mail status"),
+          ["Engine running.", "Transmit on.", "Radio path: off, APRS-IS only.", "Internet path: connected.", "Outgoing waiting: 0."])
+    check("mailbox may send with rf off", got.get("mail sending"), None)
+    e = got.get("bridge") or {}
+    check("bridge reads the engine with rf off", (e.get("reachable"), e.get("sending"), e.get("tnc"), e.get("igate")),
+          (True, True, False, "connected"))
+    check("chat reads transmit on", got.get("chat words"), "Transmit on")
+    check("chat send is queued", (got.get("chat send") or "").startswith("Queued as "), True)
+    check("mailbox send is queued", (got.get("mail send") or "").startswith("Queued as "), True)
+    sent = [x for x in link.lines if "::Q1ABC    :from the" in x]
+    check("both go by APRS-IS, first try", [x.split(":")[-1].split("{")[0] for x in sent], ["from the chat", "from the mailbox"])
+    check("nothing went on the air: no port was ever set", d.serial, None)
+
+
+def rf_on_control():
+    """The same stand-ins with rf on: the TNC port is tried and a KISS port asked for. This shows the stand-ins
+    above would see it, so their empty records mean something."""
+    serial_made.clear(), kiss_started.clear()
+    d = mk(aprsis_beacon="off")
+    aprs.SOCK = os.path.join(d.folder, "s.sock")
+    stand_ins_on([], d)
+    try:
+        async def drive():
+            task = asyncio.ensure_future(d.run())
+            for _ in range(50):
+                await asyncio.sleep(0.01)
+                if serial_made:
+                    break
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        asyncio.run(drive())
+    finally:
+        stand_ins_off()
+    check("rf on: the stand-in sees the port tried", serial_made[:1], ["Serial"])
+    check("rf on: and the KISS port asked for", kiss_started, [("127.0.0.1", 8001)])
+
+
+def rf_nothing_on_the_air():
+    """Every way a frame could go, tried by hand with a port standing by: none writes a byte."""
+    d = mkr(digi="wide", lat="41.7", lon="-72.7", status="A test status")
+    d.is_writer = ISLink()
+    d.serial = Trap()
+    check("send_frame refuses", d.send_frame(">x", why="a test"), False)
+    check("and says rf is off", d.lines[-1], "Not sent on the air, rf is off: a test")
+    d.digi = "wide"                       # forced back on, past the start's rule: the other guards still hold
+    heard = aprs.ax25_encode("Q3DEF-7", "APRS", ["WIDE1-1", "WIDE2-1"], ">repeat me")
+    check("the digipeater repeats nothing", d._digi_consider(heard), None)
+    check("its send refuses too", d._digi_send(None, heard), False)
+    ids = d.send_message("Q1ABC", "hello")
+    check("a message is queued for APRS-IS", d.outbox[ids[0]]["path"], "is")
+    d._try_rf(ids[0], d.outbox[ids[0]], d.c.wall, d.c.m)
+    check("a radio try does nothing", d.outbox[ids[0]]["tries"], 0)
+    cat_tried.clear()
+    aprs.socket.create_connection = recorded_cat
+    try:
+        check("no TNC reset", d._reset_tnc(), False)
+        check("no CAT line", d._cat("TN 0,1"), "")
+    finally:
+        aprs.socket.create_connection = real_create_connection
+    check("no CAT connection was tried", cat_tried, [])
+    d.beacon("by hand")
+    d.announce("by hand")
+    d._outbox_pass()
+    d._for_us(msg("Q1ABC", ME, "on the air somehow", 4))      # as if heard on the air: still no frame
+    check("nothing on the port after all of it", d.serial.sent, [])
+    check("the status message by APRS-IS only", f"{ME}>APZ750,TCPIP*:>A test status" in d.is_writer.lines, True)
+    check("the message by APRS-IS", f"{ME}>APZ750,TCPIP*::Q1ABC    :hello{{{ids[0]}" in d.is_writer.lines, True)
+    check("a KISS client would be closed", control_kiss(d), True)
+
+
+def control_kiss(d):
+    w = Writer()
+    w.closed = False
+    w.close = lambda: setattr(w, "closed", True)
+    w.get_extra_info = lambda name: ("127.0.0.1", 5)
+    asyncio.run(d._kiss_client(Reader("x"), w))
+    return w.closed and d.clients == set()
+
+
+def rf_beacon():
+    d = mkr(lat="41.7", lon="-72.7", symbol="/B", beacon_freq="223.4", comment="Packet BBS")
+    d.serial = Trap()
+    d.is_writer = ISLink()
+    d.beacon("by hand")
+    want = f"{ME}>APZ750,TCPIP*:=4142.00N/07242.00WB223.400MHz Packet BBS"
+    check("the beacon goes to APRS-IS with symbol and frequency", d.is_writer.lines, [want])
+    check("the beacon line", d.lines[-1], f"Beacon sent to APRS-IS: {ME} at home.")
+    check("its time is kept", d.state.get("last_beacon", 0) > 0, True)
+    d.last_beacon = 0
+    d.state["last_beacon"] = 0
+    d.started = time.time() - 100
+    d._beat_pass([time.time()])
+    check("the timer sends it when due", d.is_writer.lines, [want, want])
+    d.transmit = False
+    d.beacon("by hand")
+    check("transmit off holds the APRS-IS beacon", (len(d.is_writer.lines), d.lines[-1]),
+          (2, "Held back, transmitting is off: the beacon to APRS-IS"))
+    d.transmit = True
+    d.is_writer = None
+    d.beacon("by hand")
+    check("with the link down it says so", d.lines[-1], "No beacon: rf is off and APRS-IS is not connected.")
+    check("and nothing on the port", d.serial.sent, [])
+
+
+def rf_transmit_off():
+    """Transmit off stops every APRS-IS line of the station's own with rf off, as it does with rf on."""
+    d = mkr(lat="41.7", lon="-72.7", status="A test status")
+    d.is_writer = ISLink()
+    ids = d.send_message("Q1ABC", "waiting")
+    check("the socket's transmit off answers and expires the waiting one", control(d, "transmit off"),
+          "Transmitting is off. 1 waiting message expired.")
+    check("send refused", d.send_message("Q1ABC", "hi"), "Not queued: transmit is off.")
+    d.beacon("by hand")
+    d.announce("by hand")
+    d._from_is(f"Q1ABC>APRS,TCPIP*,qAC,T2TEST::{ME:<9}:hello{{5")
+    d._outbox_pass()
+    check("no APRS-IS line at all", d.is_writer.lines, [])
+    check("the message from the internet is still logged", [e.get("text") for e in events(d) if e.get("dir") == "in"],
+          ["hello"])
+
+
+def rf_old_outbox():
+    """A message queued on the radio path before rf was turned off goes by APRS-IS at once."""
+    d = mkr()
+    d.is_writer = ISLink()
+    d.rf = True
+    ids = d.send_message("Q1ABC", "from before")
+    d.rf = False
+    check("queued on the radio path", d.outbox[ids[0]]["path"], "rf")
+    d._outbox_pass()
+    check("moved to APRS-IS", d.lines[-2:], [f"Message to Q1ABC goes by APRS-IS now: rf is off",
+                                             f"Message to Q1ABC sent by APRS-IS, try 1 of {aprs.IS_TRIES}"])
+    check("and sent there", d.is_writer.lines, [f"{ME}>APZ750,TCPIP*::Q1ABC    :from before{{{ids[0]}"])
+
+
+def rf_socket_words():
+    d = mkr()
+    s = control(d, "status")
+    check("status says the TNC is not used", s.startswith(f"{ME}: TNC not used, rf is off, transmitting on,"), True)
+    check("status says APRS-IS only", "APRS-IS only, not connected to APRS-IS." in s, True)
+    d.is_writer, d.is_server = ISLink(), "T2TEST"
+    check("status with the link up", "APRS-IS only, server T2TEST." in control(d, "status"), True)
+    st = json.loads(control(d, "state"))
+    check("state says rf off, capability 1", (st["rf"], st["tnc"], st["capability"]), (False, False, 1))
+    check("digi fillin changes nothing", (control(d, "digi fillin"), d.digi), ("Digipeater off: rf is off.", "off"))
+    d.is_task = "a link"
+    check("igate off keeps the link", control(d, "igate off"),
+          "RF is off, so nothing is heard and nothing is gated. The APRS-IS link stays up: it carries the beacon and messages.")
+    check("and it is still there", (d.is_task, d.is_writer is not None), ("a link", True))
+    check("rf on: state says rf true", json.loads(control(mk(), "state"))["rf"], True)
+    check("rf on: status unchanged", control(mk(), "status").startswith(f"{ME}: TNC connected, transmitting on,"), True)
+
+
+def rf_freq():
+    check("frequencies", [aprs.freq_text(x) for x in ("146.52", "223.4", "440", " 441.000 ", "50.1", "1000", "99.999",
+                                                      "146.5205", "abc", "", None, "1e2", "146,520")],
+          ["146.520MHz", "223.400MHz", "440.000MHz", "441.000MHz", None, None, None, None, None, None, None, None, None])
+    conf = dict(aprs.DEFAULTS, lat="41.7", lon="-72.7", symbol="/B", beacon_freq="223.4")
+    check("a frequency alone", aprs.beacon_info(conf), "=4142.00N/07242.00WB223.400MHz")
+    check("a bad frequency is left out", aprs.beacon_info(dict(conf, beacon_freq="50.1", comment="x")), "=4142.00N/07242.00WBx")
+    check("no frequency: as before", aprs.beacon_info(dict(conf, beacon_freq="", comment="home")), "=4142.00N/07242.00WBhome")
+    d = mk(beacon_freq="50.1")
+    d._freq_check()
+    check("a bad frequency is said at the start", d.lines[-1],
+          "beacon_freq is not a frequency from 100 to 999.999 MHz, so the beacon carries none: 50.1.")
+
+
+for g in (rf_words, rf_conf_forms, rf_run, rf_on_control, rf_nothing_on_the_air, rf_beacon, rf_transmit_off, rf_old_outbox, rf_socket_words,
+          rf_freq):
+    group(g)
 import shutil
 for folder in folders:
     shutil.rmtree(folder, ignore_errors=True)

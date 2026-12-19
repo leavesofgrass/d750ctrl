@@ -266,6 +266,75 @@ An iGate passes packets heard on the air to APRS-IS, the internet network that A
 - The daemon says "iGate on" in the log with the server's name when it is logged in, and "Lost
   APRS-IS" when the link drops. It tries again, waiting longer each time, up to ten minutes.
 
+### APRS-IS only: rf = off
+
+Use this when the radio's TNC belongs to another program, for
+example a packet BBS on a simplex frequency. Set it in
+`aprs.conf` and restart the daemon:
+
+```text
+rf = off
+```
+
+With rf off, d750-aprs never:
+
+- opens the TNC port, so another program can own it;
+- opens the KISS port in `kiss_listen`;
+- sends a CAT line to d750d, so no TNC reset;
+- digipeats; `digi` stays off;
+- sends anything on the air.
+
+Over APRS-IS it still:
+
+- logs in with `call` and `aprsis_pass`, whatever `igate`
+  says. `igate off` leaves this link up;
+- beacons every `interval` minutes, and on
+  `d750-aprs beacon`, straight to APRS-IS;
+- sends the status message there;
+- receives messages, acknowledges them by APRS-IS, logs
+  them and sends the ntfy notices;
+- sends messages: 3 tries a minute apart, 30 minutes at
+  most. A message waiting for the radio from before goes by
+  APRS-IS at once.
+
+Transmit still rules: with transmit off nothing of the
+station's own goes to APRS-IS, as with rf on.
+
+aprs-mail, aprs-bridge and aprschat work as before. The
+mailbox's `status` says "Radio path: off, APRS-IS only."
+`d750-aprs status` starts "TNC not used, rf is off".
+`d750-aprs state` gives `"rf": false`.
+
+It needs `aprsis_pass`. Without it the log says the station
+is not on APRS-IS at all. Any word but `on` means off, so a
+mistyped word leaves the radio alone. The start line says
+which word it read.
+
+#### A beacon for a packet BBS
+
+The beacon can say where to find the BBS. For example:
+
+```text
+symbol = /B
+beacon_freq = 223.400
+comment = Packet BBS, connect N0CALL-2
+```
+
+`/B` is "BBS or PBBS" in the primary symbol table. The old
+PBBS symbol `/]` became "Mail/Post Office" in 2004.
+
+`beacon_freq` goes first in the comment, as `223.400MHz`
+and a space. It works with rf on too. Empty sends none.
+
+What was checked: the APRS 1.2 draft c (November 2024),
+chapter 19, puts a frequency in the first 10 bytes of the
+comment as `FFF.FFFMHz`, "MHz" in mixed case, and starts
+what follows with a space. Bob Bruninga's symbol list gives
+`/B` for BBS. Not checked: how each map site or radio shows
+it. The format has three digits before the point, so
+`beacon_freq` takes 100 to 999.999 MHz only; anything else
+is left out and the start says so.
+
 ### Fill-in digipeater
 
 A digipeater repeats packets it hears so that others farther away can hear them.
@@ -424,6 +493,8 @@ page](settings.md) lists every one:
 - `transmit`: off until you turn it on.
 - `igate` and `aprsis_pass`: only if you want to be an iGate.
 - `digi`: only if you want to be a digipeater.
+- `rf`: `off` for APRS-IS only, when another program owns
+  the TNC. See "APRS-IS only" above.
 
 A `#` in the file starts a comment, even in the middle of a line, so a `#` cannot be part of a
 value. The file holds your position and passcode. When a subcommand changes a value in it, the

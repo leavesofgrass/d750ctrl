@@ -5,3 +5,5 @@ log/
 mem/
 commands.txt
 d750d.service
+# Local only: the names the public-name check looks for. Never committed.
+tests/private-names.txt

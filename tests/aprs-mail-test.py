@@ -384,6 +384,18 @@ b.cmd_status()
 check("status, one item a line", out.lines()[:5], ["Engine running.", "Transmit on.", "Radio path: TNC connected.",
                                                    "Internet path: connected.", "Outgoing waiting: 2."])
 check("status names the zone", out.lines()[5].startswith("Times are in "), True)
+# The engine with rf = off: its status words, as d750-aprs says them then.
+eng["status"] = ("W7TST-2: TNC not used, rf is off, transmitting on, up 3 minutes, 1 messages waiting. "
+                 "APRS-IS only, server T2TEST. Digipeater off: rf is off. Auto ack on.")
+b, out = box()
+b.cmd_status()
+check("status with rf off", out.lines()[:5], ["Engine running.", "Transmit on.", "Radio path: off, APRS-IS only.",
+                                              "Internet path: connected.", "Outgoing waiting: 1."])
+eng["status"] = eng["status"].replace("APRS-IS only, server T2TEST.", "APRS-IS only, not connected to APRS-IS.")
+b, out = box()
+b.cmd_status()
+check("status with rf off and the link down", out.lines()[3], "Internet path: not connected.")
+eng["status"] = STATUS
 
 # The session, as typed, with the prompt.
 b, out = box(["new", "1", "bogus", "list W7XYZ-99", "help", "more", "q"])
