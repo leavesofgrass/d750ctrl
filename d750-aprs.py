@@ -202,6 +202,12 @@ DEFAULTS = {
     "notify_topic": "aprs",
     "restart_check": "on",
     "deaf_minutes": "90",
+    "notify_restarts": "all",
+    "restart_cycle_minutes": "184",
+    "restart_slack_minutes": "10",
+    "restart_limit": "8",
+    "notify_good_news": "on",
+    "daily_note": "",
     "power_cycle_cmd": "",
     "status": "",
     "status_interval": "360",
@@ -1648,11 +1654,81 @@ class Daemon:
         when = f"{datetime.fromtimestamp(now):%H:%M}"
         gap = f" {span_words(now - last)} after the last one." if last and now > last else ""
         self.say(f"The radio restarted at {when}: restart {count} today.{gap}")
-        self.notify("alerts", f"TM-D750 restarted, {when}", f"Restart {count} today.{gap} TNC reset follows.", 3)
+        why = self._restart_unusual(count, last, now)
+        self._tally("restarts")
+        if why:
+            self._tally("restarts_unusual")
+        mode = self.conf.get("notify_restarts", "all").lower()
+        if mode == "all":
+            self.notify("alerts", f"TM-D750 restarted, {when}", f"Restart {count} today.{gap} TNC reset follows.", 3)
+        elif mode == "unusual" and why:
+            self.notify("alerts", f"TM-D750 restarted, {when}",
+                        f"Restart {count} today.{gap} {why} TNC reset follows.", 4)
         deaf = int(self.conf.get("deaf_minutes") or 0)
         if deaf > 0:
             self._later(deaf * 60, self._deaf_check, now)
         return True
+
+    def _restart_unusual(self, count, last, now):
+        """Why a restart breaks the usual pattern, in words, or "" when it fits: more than restart_limit in a
+        day, or a gap from the last restart more than restart_slack_minutes away from restart_cycle_minutes.
+        The first restart this daemon sees has no gap to judge."""
+        def num(key, default):
+            try:
+                return float(self.conf.get(key) or default)
+            except ValueError:
+                return float(default)
+        limit = int(num("restart_limit", 8))
+        if limit > 0 and count > limit:
+            return f"More than {limit} today."
+        if last and now > last:
+            gap_min = (now - last) / 60
+            cycle, slack = num("restart_cycle_minutes", 184), num("restart_slack_minutes", 10)
+            if cycle > 0 and abs(gap_min - cycle) > slack:
+                return f"Off the usual {int(cycle)}-minute cycle."
+        return ""
+
+    def _tally(self, key):
+        """Count one event for the daily note, kept in the state file."""
+        tallies = self.state.setdefault("tallies", {})
+        tallies[key] = int(tallies.get(key, 0)) + 1
+        self._save_state()
+
+    def _daily_note_delay(self, now=None):
+        """Seconds until the next daily_note time (HH:MM), or None when it is off or not a time."""
+        spec = (self.conf.get("daily_note") or "").strip()
+        try:
+            hour, minute = (int(x) for x in spec.split(":"))
+            if not (0 <= hour < 24 and 0 <= minute < 60):
+                return None
+        except ValueError:
+            return None
+        now = time.time() if now is None else now
+        at = datetime.fromtimestamp(now).replace(hour=hour, minute=minute, second=0, microsecond=0)
+        delay = at.timestamp() - now
+        return delay if delay > 0 else delay + 86400
+
+    def _schedule_daily_note(self, now=None):
+        delay = self._daily_note_delay(now)
+        if delay is not None:
+            self._later(delay, self._daily_note)
+
+    def _daily_note(self, now=None):
+        """One short summary of the radio's day on alerts, priority 2, then the tallies start again."""
+        now = time.time() if now is None else now
+        t = self.state.get("tallies", {})
+        since = float(self.state.get("tallies_since", 0.0))
+        since_words = f"Since {datetime.fromtimestamp(since):%a %H:%M}" if since else "Since the last note"
+        restarts, odd = int(t.get("restarts", 0)), int(t.get("restarts_unusual", 0))
+        lines = [f"{since_words}: {restarts} restarts, {odd} off pattern."]
+        lines.append(f"Heard again after {int(t.get('heard', 0))}. Beacon carried after {int(t.get('carried', 0))}.")
+        lines.append(f"Nothing heard for {self.conf.get('deaf_minutes') or 0} minutes: {int(t.get('deaf', 0))}.")
+        self.say("Daily note: " + " ".join(lines))
+        self.notify("alerts", f"TM-D750 daily note, {datetime.fromtimestamp(now):%a %H:%M}", " ".join(lines), 2)
+        self.state["tallies"] = {}
+        self.state["tallies_since"] = now
+        self._save_state()
+        self._schedule_daily_note(now + 60)
 
     def _after_return(self):
         """After every return of the TNC port: a TNC reset at CHECK_AFTER, then the check beacon. A second
@@ -1693,7 +1769,12 @@ class Daemon:
         self.heard_since_restart = True
         since = f"{span_words(now - self.restart_at)} after the {datetime.fromtimestamp(self.restart_at):%H:%M} restart."
         self.say(f"First packet heard {since}")
-        self.notify("alerts", f"TM-D750 hearing again, {datetime.fromtimestamp(now):%H:%M}", f"First packet {since}", 2)
+        self._tally("heard")
+        if self._good_news():
+            self.notify("alerts", f"TM-D750 hearing again, {datetime.fromtimestamp(now):%H:%M}", f"First packet {since}", 2)
+
+    def _good_news(self):
+        return self.conf.get("notify_good_news", "on").lower() in ("on", "yes")
 
     def _deaf_check(self, token, now=None):
         """deaf_minutes after a restart with nothing heard: one notice for that restart. None when a later
@@ -1706,6 +1787,7 @@ class Daemon:
         when = f"{datetime.fromtimestamp(token):%H:%M}"
         mins = int(self.conf.get("deaf_minutes") or 0)
         self.say(f"Nothing heard since the radio restarted at {when}, {mins} minutes ago.")
+        self._tally("deaf")
         self.notify("alerts", f"TM-D750 has heard nothing since {when}", f"{mins} min since it restarted. Check the radio.", 4)
 
     def _cat(self, line):
@@ -1775,10 +1857,12 @@ class Daemon:
         self.push("beacon", f"beacon carried by {who[1]}" if who else "beacon on APRS-IS")
         if self.restart_at is not None and not self.carried_said:
             self.carried_said = True
+            self._tally("carried")
             now = time.time() if now is None else now
-            self.notify("alerts", f"TM-D750 beacon carried by {who[1] if who else 'an iGate'}, "
-                        f"{datetime.fromtimestamp(now):%H:%M}",
-                        f"First beacon carried since the {datetime.fromtimestamp(self.restart_at):%H:%M} restart.", 2)
+            if self._good_news():
+                self.notify("alerts", f"TM-D750 beacon carried by {who[1] if who else 'an iGate'}, "
+                            f"{datetime.fromtimestamp(now):%H:%M}",
+                            f"First beacon carried since the {datetime.fromtimestamp(self.restart_at):%H:%M} restart.", 2)
 
     def _beacon_check(self, token):
         """No iGate carried the beacon. Usual at this station, so a line in the log and nothing more: no notice,
@@ -1938,6 +2022,10 @@ class Daemon:
         import serial
         self.started, self.started_mono = time.time(), self.mono()
         self.tnc_down_since = self.started_mono
+        if not self.state.get("tallies_since"):
+            self.state["tallies_since"] = time.time()
+            self._save_state()
+        self._schedule_daily_note()
         self.say(f"d750-aprs for {self.call} starting. Transmitting is {'on' if self.transmit else 'off'}.")
         self._conf_check()
         self.say(f"Auto ack is {'on' if self.auto_ack else 'off'}: aprs.conf says auto_ack = {self.auto_ack_word.strip()[:20] or 'nothing'}.")

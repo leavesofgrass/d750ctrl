@@ -78,6 +78,15 @@ notify_topic = aprs
 restart_check = on
 # Minutes after a restart with nothing heard before one notice on alerts. 0 sends none.
 deaf_minutes = 90
+# Restart notices: all, unusual (only a restart that breaks the pattern below), or off.
+notify_restarts = all
+restart_cycle_minutes = 184
+restart_slack_minutes = 10
+restart_limit = 8
+# "Hearing again" and "beacon carried" after a restart: on, or off for the log only.
+notify_good_news = on
+# A time such as 07:00 for one summary a day on alerts. Empty sends none.
+daily_note =
 # Nothing runs this yet. A real check that the radio transmits will; the iGate test never does.
 # For example: d750-power cycle 10   (the relay on the Leonardo, relay/d750-relay)
 # or a Home Assistant webhook that switches the supply off and on: curl -fsS -m 10 -X POST http://HA:8123/api/webhook/ID

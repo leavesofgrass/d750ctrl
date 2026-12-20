@@ -214,6 +214,17 @@ These three are sent to the TNC every time d750-aprs connects to it.
   the radio. Default: `on`.
 - `deaf_minutes`: minutes after a restart with nothing heard before one notice. `0` sends none.
   Default: `90`.
+- `notify_restarts`: which restart notices go to `alerts`. `all` sends one per restart, priority 3.
+  `unusual` sends only a restart that breaks the pattern, priority 4, saying why. `off` sends none.
+  Default: `all`.
+- `restart_cycle_minutes`, `restart_slack_minutes`, `restart_limit`: the pattern `unusual` judges
+  by. A restart is unusual when its gap from the last one is more than the slack away from the
+  cycle, or when it is past the limit for the day. Defaults: `184`, `10` and `8`.
+- `notify_good_news`: `on` sends "hearing again" and "beacon carried" after a restart, priority 2.
+  `off` keeps them in the log only. The beacon push to Uptime Kuma goes either way. Default: `on`.
+- `daily_note`: a time, such as `07:00`, for one summary a day on `alerts`, priority 2: restarts,
+  how many were off pattern, how many heard again or had a beacon carried, and how many went deaf.
+  Empty sends none. Default: empty.
 - `power_cycle_cmd`: a command for a power cycle after a real transmit check. Nothing runs it now.
   Default: empty. Example: `power_cycle_cmd = d750-power cycle 10`. The example file also shows a
   `curl` command that posts to a Home Assistant webhook, with placeholders for its address and ID.

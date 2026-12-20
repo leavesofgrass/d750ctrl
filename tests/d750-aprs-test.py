@@ -486,7 +486,56 @@ def no_transmit_claim():
     check("and it sends no notice itself", d.told, [])
 
 
-for g in (restart_count, reset_first, hearing, deaf, igate_miss, good_news, no_transmit_claim):
+def quiet_notices():
+    # notify_restarts = unusual: a restart on the usual cycle is counted, not sent.
+    d = fresh(notify_restarts="unusual", notify_good_news="off")
+    d._restart_seen(now=T)
+    check("first restart seen: no gap to judge, nothing sent", d.told, [])
+    d._restart_seen(now=T + 184 * 60)
+    check("on the 184-minute cycle: nothing sent", d.told, [])
+    d._restart_seen(now=T + 184 * 60 + 120 * 60)
+    check("off the cycle: one notice, priority 4", [(x[1], x[3]) for x in d.told], [("TM-D750 restarted, 16:43", 4)])
+    check("and it says why", "Off the usual 184-minute cycle." in d.told[-1][2], True)
+    d.told.clear()
+    d._heard_air(now=T + 184 * 60 + 125 * 60)
+    check("good news off: hearing again not sent", d.told, [])
+    d.beacon_watch = T
+    d._own_seen(f"{me}>APZ750,WIDE1-1,qAR,K7BCX-10:=hello", now=T + 184 * 60 + 126 * 60)
+    check("good news off: beacon carried not sent", d.told, [])
+    check("the Kuma push still goes", d.pushed[-1], ("beacon", "beacon carried by K7BCX-10"))
+    tallies = d.state["tallies"]
+    check("tallies kept", (tallies["restarts"], tallies["restarts_unusual"], tallies["heard"], tallies["carried"]), (3, 1, 1, 1))
+    # More than restart_limit in a day is unusual even on the cycle.
+    d = fresh(notify_restarts="unusual", restart_limit="2")
+    d._restart_seen(now=T)
+    d._restart_seen(now=T + 184 * 60)
+    d._restart_seen(now=T + 2 * 184 * 60)
+    check("past the daily limit: sent", [x[3] for x in d.told], [4])
+    check("and says so", "More than 2 today." in d.told[-1][2], True)
+    # notify_restarts = off sends none, and the deaf warning still goes.
+    d = fresh(notify_restarts="off", deaf_minutes="180")
+    d._restart_seen(now=T)
+    d._restart_seen(now=T + 300 * 60)
+    check("restarts off: none sent", d.told, [])
+    check("deaf timer at 180 minutes", [x for x in d.later if x[1] == "_deaf_check"][-1][0], 10800)
+    d._deaf_check(T + 300 * 60, now=T + 480 * 60)
+    check("deaf warning still sent", [x[3] for x in d.told], [4])
+    # The daily note.
+    d = fresh(daily_note="07:00")
+    check("daily note delay is within a day", 0 < d._daily_note_delay(now=T) <= 86400, True)
+    check("no daily note when off", fresh()._daily_note_delay(now=T), None)
+    check("a bad time is off", fresh(daily_note="25:99")._daily_note_delay(now=T), None)
+    d._restart_seen(now=T)
+    d._heard_air(now=T + 600)
+    d.told.clear()
+    d._daily_note(now=T + 3600)
+    check("daily note: one notice, priority 2", (len(d.told), d.told[0][3]), (1, 2))
+    check("daily note counts", "1 restarts, 0 off pattern." in d.told[0][2] and "Heard again after 1." in d.told[0][2], True)
+    check("tallies start again", d.state["tallies"], {})
+    check("and the next note is scheduled", d.later[-1][1], "_daily_note")
+
+
+for g in (restart_count, reset_first, hearing, deaf, igate_miss, good_news, no_transmit_claim, quiet_notices):
     group(g)
 tmpdir.cleanup()
 aprs._quietly = real
