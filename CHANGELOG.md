@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- New in `d750 fixup`: `CHANNEL_B=NNN` in `fixup.conf` keeps band B on a memory channel, such as a
+  packet BBS's. Fixup recalls the channel when band B is elsewhere, and warns without changing
+  anything when the channel is not programmed. A refused recall no longer ends fixup's other
+  checks. New units `config/d750-fixup.service.in` and `config/d750-fixup.timer` run fixup every 3
+  minutes, so a restart of the radio is put right within minutes.
 - New in d750-aprs: the setting `rf`, `on` by default; on, nothing changes. `rf = off` is APRS-IS
   only, for when another program owns the radio's TNC, such as a packet BBS on a simplex frequency.
   The TNC port is never opened, no KISS port is shared, no TNC reset goes through d750d, the

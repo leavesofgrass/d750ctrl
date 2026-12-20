@@ -76,6 +76,13 @@ check "fixup turns it off" "Fixed: GPS PC output now 0" d750 fixup
 d750 squelch B 5 >/dev/null
 check "fixup squelch" "Fixed: band B squelch 3" d750 fixup
 check "fixup clean" "Pass: band B squelch 3" d750 fixup
+check "fixup without CHANNEL_B leaves band B alone" "Pass: band B squelch 3" d750 fixup
+printf 'TNC=2,1\nSQUELCH_B=3\nGPS_OUTPUT=0\nCHANNEL_B=1   # the BBS channel\n' > "$D750_CONF_DIR/fixup.conf"
+check "fixup recalls band B's channel" "Fixed: band B on channel 001, 144.390 MHz" d750 fixup
+check "fixup channel already right" "Pass: band B on channel 001" d750 fixup
+printf 'TNC=2,1\nSQUELCH_B=3\nGPS_OUTPUT=0\nCHANNEL_B=045\n' > "$D750_CONF_DIR/fixup.conf"
+check "fixup channel not programmed" "Warn: band B could not be put on channel 045" d750 fixup
+printf 'TNC=2,1\nSQUELCH_B=3\nGPS_OUTPUT=0\n' > "$D750_CONF_DIR/fixup.conf"
 check "vox read" "VOX off" d750 vox
 check "vox on" "VOX: on" d750 vox on
 check "vox off" "VOX: off" d750 vox off

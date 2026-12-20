@@ -1,0 +1,7 @@
+[Unit]
+Description=d750 fixup: put back the TNC mode, band B's squelch and channel, and the GPS output
+After=d750d.service
+
+[Service]
+Type=oneshot
+ExecStart=@HERE@/d750 fixup

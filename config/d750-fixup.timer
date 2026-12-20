@@ -1,0 +1,10 @@
+[Unit]
+Description=Run d750 fixup every 3 minutes, so a restart of the radio is put right within minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=3min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

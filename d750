@@ -210,6 +210,14 @@ CONF
   say "Pass: radio answers $id"
   cur=$(body "$(ask TN)"); if [ "$cur" = "$tnc_want" ]; then say "Pass: tnc $(tnc_name "${cur%,*}") on band $(band_letter "${cur#*,}")"; else set_cmd "TN $tnc_want" >/dev/null && say "Fixed: tnc now $tnc_want (was $cur)"; fi
   cur=$(field "$(body "$(ask 'SQ 1')")" 2); if [ "$cur" = "$sq_want" ]; then say "Pass: band B squelch $cur"; else set_cmd "SQ 1,$sq_want" >/dev/null && say "Fixed: band B squelch $sq_want (was $cur)"; fi
+  # CHANNEL_B: the memory channel band B sits on, such as a packet BBS channel; unset means leave band B alone.
+  ch_want=$(sed -nE 's/^CHANNEL_B=([0-9]{1,3})([^0-9].*)?$/\1/p' "$FIXCONF")
+  if [ -n "$ch_want" ]; then
+    ch_want=$(printf '%03d' "$((10#$ch_want))"); cur=$(body "$(ask 'MR 1')")
+    if [ "$cur" = "$ch_want" ]; then say "Pass: band B on channel $ch_want"
+    elif ( set_cmd "MR 1,$ch_want" >/dev/null 2>&1 ); then say "Fixed: band B on channel $ch_want, $(mhz "$(field "$(body "$(ask 'FQ 1')")" 2)") MHz (was $cur)"
+    else say "Warn: band B could not be put on channel $ch_want (it answered $cur); is the channel programmed?"; fi
+  fi
   gp=$(ask GP); if [[ $gp == GP* ]]; then on=$(field "$(body "$gp")" 1); out=$(field "$(body "$gp")" 2); if [ "$out" = "$gps_want" ]; then say "Pass: GPS $([ "$on" = 1 ] && echo on || echo off), PC output $([ "$out" = 1 ] && echo on || echo off)"; else set_cmd "GP $on,$gps_want" >/dev/null && say "Fixed: GPS PC output now $gps_want (was $out)"; fi; else say "note: GP not answered ($gp); check menu 403 by hand"; fi
   case "$st" in *"unsolicited bytes seen 0"*) say "Pass: nothing unsolicited on the CAT port";; *) say "Warn: ${st##*; }; something streams on the CAT port (menu 403 or 982)";; esac
   [ -n "$(radio_source)" ] && say "Pass: sound card present" || say "Warn: the radio's sound card is not present"
